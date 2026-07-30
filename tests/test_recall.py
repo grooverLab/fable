@@ -142,5 +142,32 @@ class TestSearch(RecallBase):
         self.assertIn("first_ts", h)
 
 
+class TestTagBoostHelpers(unittest.TestCase):
+    """Tag-boost ranking primitives (the hard project tier is verified on live
+    data; these lock the additive tag-overlap scoring)."""
+
+    def test_query_terms_drops_stopwords_and_short(self):
+        from fable.recall import _query_terms
+        self.assertEqual(_query_terms("how does AUTH rotation work?"),
+                         {"auth", "rotation", "work"})
+        self.assertEqual(_query_terms(""), set())
+
+    def test_tag_boost_value_overlap_per_tag(self):
+        from fable.recall import _query_terms, _tag_boost, _TAG_BOOST_PER
+        q = _query_terms("auth rotation jwt")
+        # topic:auth + decision:rotation overlap; technology:python does not
+        self.assertEqual(
+            _tag_boost(["topic:auth", "decision:rotation", "technology:python"],
+                       q), 2 * _TAG_BOOST_PER)
+
+    def test_tag_boost_zero_and_capped(self):
+        from fable.recall import _query_terms, _tag_boost, _TAG_BOOST_CAP
+        q = _query_terms("auth rotation jwt token refresh login")
+        self.assertEqual(_tag_boost([], q), 0.0)
+        self.assertEqual(_tag_boost(["topic:billing"], q), 0.0)
+        many = ["a:auth", "b:rotation", "c:jwt", "d:token", "e:refresh", "f:login"]
+        self.assertEqual(_tag_boost(many, q), _TAG_BOOST_CAP)  # 6×3 → capped at 8
+
+
 if __name__ == "__main__":
     unittest.main()

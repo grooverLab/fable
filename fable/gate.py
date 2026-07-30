@@ -233,12 +233,13 @@ def deny_message(pend):
              for u, t in pend]
     return (
         f"⛔ COMPACTION-READ GATE — {len(pend)} recovery thread(s) unread.\n"
-        "This session was compacted; the summary is lossy. Before any "
-        "Edit/Write/MultiEdit you must READ each thread below and ATTEST it "
-        "with a one-line summary (validated against the thread — a generic or "
-        "empty summary is rejected):\n" + "\n".join(lines) +
+        "This session was compacted; the summary is lossy. EVERY tool is "
+        "blocked except reading (Read/Glob/Grep) and fable_thread/fable_attest "
+        "— no edit, write, bash, git, or subagent until you READ each thread "
+        "below and ATTEST it with a one-line summary (validated against the "
+        "thread — a generic or empty summary is rejected):\n" + "\n".join(lines) +
         "\nfable_thread and fable_attest are NOT blocked — clear the gate, then "
-        "your edit will go through. (This exists because a freshly-compacted "
+        "your work will go through. (This exists because a freshly-compacted "
         "model that trusts the summary ships wrong work.)\n"
         "If fable_attest is unavailable (an MCP server predating this feature), "
         "restart the session — or the user can disable the gate with "

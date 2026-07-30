@@ -10,6 +10,7 @@ The live agent is never asked to tag anything (that failed empirically:
                topic vocabulary emerges from the corpus with no taxonomy
   wikilinks  — bonus signal if any survive in the text
 """
+import json
 import math
 import re
 from collections import Counter
@@ -133,10 +134,64 @@ def _flush(run: List[str], phrases: Counter):
                     phrases[phrase] += 1
 
 
-def index_terms(db_path: str, top_k: int = 12) -> dict:
-    """Rebuild the terms table from FTS content, grouped by thread."""
+# Bump when the EXTRACTION logic changes (operatives list, regexes, phrase
+# scoring, top_k semantics). It is part of the skip fingerprint, so a logic
+# change forces one rebuild instead of silently serving terms derived by the
+# previous version - the one staleness case row counts cannot detect.
+_TERMS_VERSION = 1
+
+
+def _terms_fingerprint(conn, top_k: int):
+    """A cheap signature of everything index_terms() reads. Measured 0.17s
+    against the 88s rebuild it guards, i.e. 0.2%.
+
+    Counts alone are NOT enough: a slim rewrites a record's bytes in place, so
+    the row count and max rowid are unchanged while the content is not. The
+    SUMs catch that. Cards are included because card rows carry a prompt_id and
+    therefore feed the same FTS query."""
+    row = conn.execute(
+        "SELECT (SELECT COUNT(*) FROM records), (SELECT MAX(rowid) FROM records),"
+        " (SELECT SUM(text_bytes) FROM records), (SELECT SUM(length) FROM records),"
+        " (SELECT COUNT(*) FROM cards), (SELECT MAX(rowid) FROM cards),"
+        " (SELECT COUNT(*) FROM threads)").fetchone()
+    return json.dumps([_TERMS_VERSION, top_k] + list(row))
+
+
+def index_terms(db_path: str, top_k: int = 12, force: bool = False) -> dict:
+    """Rebuild the terms table from FTS content, grouped by thread.
+
+    SKIPPED WHOLESALE when nothing it reads has changed. This is a full-corpus
+    rebuild - measured 88.0s and 1,167 MB peak on a 1.6 GB index - and it runs
+    on every discover pass, i.e. at boot and every 30 minutes forever, whether
+    or not a single thread changed.
+
+    Skipping is the only safe optimisation here, and deliberately so. The
+    `concept` rows are NOT per-thread: their score is tf * log(1 + n_threads /
+    df[phrase]) where df spans the whole corpus, and only the top_k survive. One
+    new thread shifts df for every phrase it contains, which can change which
+    concepts win in unrelated threads. So "re-extract only changed threads"
+    would produce a DIFFERENT table, and since search and the scout rank on
+    these rows, recall would drift with nothing failing. Recomputing everything
+    or nothing keeps the output bit-identical to the old behaviour."""
     conn = fdb.connect(db_path)
     try:
+        fp = None
+        if not force:
+            try:
+                fp = _terms_fingerprint(conn, top_k)
+                prev = conn.execute(
+                    "SELECT value FROM meta WHERE key='terms_fingerprint'"
+                ).fetchone()
+                if prev and prev[0] == fp:
+                    cached = conn.execute(
+                        "SELECT value FROM meta WHERE key='terms_stats'"
+                    ).fetchone()
+                    if cached:
+                        out = json.loads(cached[0])
+                        out["skipped"] = True
+                        return out
+            except Exception:
+                fp = None          # any doubt -> do the full rebuild
         per_thread: Dict[str, List[str]] = {}
         for prompt_id, content in conn.execute(
                 "SELECT prompt_id, content FROM fts "
@@ -179,6 +234,21 @@ def index_terms(db_path: str, top_k: int = 12) -> dict:
                 "INSERT OR REPLACE INTO terms(term, kind, prompt_id, count, "
                 "score) VALUES(?,?,?,?,?)", rows[i:i + 2000])
             conn.commit()
-        return {"threads": len(per_thread), "terms": len(rows)}
+        stats = {"threads": len(per_thread), "terms": len(rows)}
+        # Fingerprint AFTER the write, and re-read it rather than reusing the
+        # value from the top: the rebuild itself commits, and a concurrent
+        # writer may have landed meanwhile. Storing a stale signature would skip
+        # the next rebuild and leave terms genuinely behind.
+        try:
+            conn.execute(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES('terms_fingerprint', ?)",
+                (_terms_fingerprint(conn, top_k),))
+            conn.execute(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES('terms_stats', ?)",
+                (json.dumps(stats),))
+            conn.commit()
+        except Exception:
+            pass
+        return stats
     finally:
         conn.close()

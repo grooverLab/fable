@@ -79,22 +79,34 @@ class TestAperture(unittest.TestCase):
         self.assertIn("tr1", uuids)
         self.assertIn("a1", uuids)          # the matching tool_use, auto-included
 
-    def test_seals_a_vault_version_before_appending(self):
-        curate.apply(self.live, ["a2"], backup_dir=self.vault)
-        sealed = glob.glob(os.path.join(self.vault, "**", "v*.jsonl"),
-                           recursive=True)
-        self.assertTrue(sealed)
-        # the sealed copy is the PRE-curation state (no wall in it)
-        body = open(sealed[0]).read()
-        self.assertNotIn("compact_boundary", body)
+    def test_vaults_pre_curation_state_to_fat(self):
+        from fable.indexer import index_vault
+        from fable.extract import fts_extract_fn
+        fatroot = os.path.join(self.dir, "fatvault")
+        os.environ["FABLE_FAT"] = fatroot
+        try:
+            db = os.path.join(self.dir, "f.db")
+            index_vault(db, [], live_file=self.live, extract_fn=fts_extract_fn,
+                        session_id="test-session", project="proj")
+            curate.apply(self.live, ["a2"], db_path=db, project="proj")
+            fatfile = os.path.join(fatroot, "proj", "test-session.jsonl")
+            self.assertTrue(os.path.exists(fatfile))      # vaulted to the fat
+            body = open(fatfile).read()
+            self.assertIn("start the auth work", body)    # pre-curation kept
+            self.assertNotIn("compact_boundary", body)    # PRE-curation state only
+        finally:
+            os.environ.pop("FABLE_FAT", None)
 
     def test_empty_focus_refused(self):
         with self.assertRaises(ValueError):
             curate.apply(self.live, [], backup_dir=self.vault)
 
-    def test_backup_dir_required(self):
-        with self.assertRaises(ValueError):
-            curate.apply(self.live, ["a2"], backup_dir=None)
+    def test_works_without_db_skips_fat(self):
+        # no db_path → no fat seal (the Stop hook / auto-sweep vault the records
+        # later), but append-in-place still happens; backup_dir no longer required
+        rep = curate.apply(self.live, ["a2"])
+        self.assertEqual(len(open(self.live).read().splitlines()), 5 + 2)
+        self.assertIsNone(rep["sealed"])
 
     def test_plan_previews_without_writing(self):
         before = open(self.live).read()

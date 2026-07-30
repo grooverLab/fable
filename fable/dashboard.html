@@ -371,8 +371,10 @@ button.danger:hover{background:#ff8557}
     <button class="tab" data-tab="files" title="Files — time-travel diffs"><i>▤</i><span>FILES</span></button>
     <button class="tab" data-tab="cards" title="Cards — AI summaries"><i>▦</i><span>CARDS</span></button>
     <button class="tab" data-tab="triage" title="Triage — review &amp; promote invented tags"><i>⊺</i><span>TRIAGE</span></button>
+    <button class="tab" data-tab="friction" title="Friction — where you corrected the agent"><i>⚠</i><span>FRICTION</span></button>
     <button class="tab" data-tab="tasks" title="Tasks — the durable backlog &amp; drift across every session"><i>☑</i><span>TASKS</span></button>
     <button class="tab" data-tab="rules" title="Rules — standing directives you repeat, clustered &amp; approved"><i>⚖</i><span>RULES</span></button>
+    <button class="tab" data-tab="skills" title="Skills — recurring procedures, briefed for /skill-creator"><i>✦</i><span>SKILLS</span></button>
     <button class="tab" data-tab="prune" title="Prune — slim a session"><i>⚗</i><span>PRUNE</span></button>
     <button class="tab" data-tab="compose" title="Compose / Loom"><i>⊞</i><span>LOOM</span><span class="tabbadge" id="bk-count" style="display:none"></span></button>
     <button class="tab" data-tab="graph" title="Graph"><i>◌</i><span>GRAPH</span></button>
@@ -474,6 +476,7 @@ button.danger:hover{background:#ff8557}
       <div class="searchrow">
         <select id="pr-session"></select>
         <button class="ghost" onclick="previewPrune();loadPruneCategories()">scan session</button>
+        <button class="ghost" id="pr-mute" onclick="togglePruneMute()" title="Run this session cold: no injected memory, and its recall tools and CLI refuse. Capture keeps running, so nothing is lost.">mute session</button>
       </div>
       <div class="steps">
         <span><b>1</b> pick a session — its live file is scanned for recoverable weight</span>
@@ -673,8 +676,10 @@ button.danger:hover{background:#ff8557}
     </section>
     <section id="view-cards" style="display:none"><div class="loading">loading cards…</div></section>
     <section id="view-triage" style="display:none"><div class="loading">loading triage…</div></section>
+    <section id="view-friction" style="display:none"><div class="loading">scanning for friction…</div></section>
     <section id="view-tasks" style="display:none"><div class="loading">reconstructing the backlog…</div></section>
     <section id="view-rules" style="display:none"><div class="loading">clustering rules…</div></section>
+    <section id="view-skills" style="display:none"><div class="loading">loading skill candidates…</div></section>
 
     <section id="view-costs" style="display:none"><div class="loading">computing telemetry…</div></section>
 
@@ -761,13 +766,14 @@ const esc=t=>(t??"").toString().replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">
 const fmt=n=>n>=1e9?(n/1e9).toFixed(1)+"G":n>=1e6?(n/1e6).toFixed(1)+"M":n>=1e3?(n/1e3).toFixed(1)+"k":(n??0);
 let currentThread=null;
 let threadReturn="search";   // the tab a thread was opened FROM (state-aware ← back)
-const VIEWS=["search","thread","compose","graph","editor","prune","files","cards","triage","tasks","rules","costs","settings","stats","logs"];
+const VIEWS=["search","thread","compose","graph","editor","prune","files","cards","triage","friction","tasks","rules","skills","costs","settings","stats","logs"];
 
 /* ── tabs ── */
 document.querySelectorAll(".tab").forEach(t=>t.onclick=()=>showTab(t.dataset.tab));
 let activeTab="search";
 function showTab(name){
   if(name!=="costs")dtip.hide&&dtip.hide();
+  if(activeTab==="logs"&&name!=="logs"&&typeof stopLogStream==="function")stopLogStream();
   activeTab=name;
   if($("#bb-tab"))$("#bb-tab").textContent=name;
   document.querySelectorAll(".tab").forEach(t=>t.classList.toggle("active",t.dataset.tab===name));
@@ -777,8 +783,10 @@ function showTab(name){
   if(name==="compose")renderLoom();
   if(name==="cards")loadCards();
   if(name==="triage")loadTriage();
+  if(name==="friction")loadFriction();
   if(name==="tasks")loadTasks();
   if(name==="rules")loadRules();
+  if(name==="skills")loadSkills();
   if(name==="stats")loadStats();
   if(name==="logs")loadLogs();
   if(name==="graph"){loadGraph().then(()=>{
@@ -832,39 +840,66 @@ function relTime(ts){
   return String(ts).slice(0,10);
 }
 function isLive(ts){return ts&&(Date.now()-new Date(ts).getTime())<900000;}
+let LOG_LAST_EPOCH=0, LOG_ES=null, LOG_PAUSED=false, LOG_LVL=null;
+const LVLC={error:'var(--ember)',warn:'#e0a83a',drop:'#d8863a',info:'var(--dim)',debug:'var(--faint)'};
+const ltime=e=>{try{return new Date((e.epoch||0)*1000).toLocaleTimeString(undefined,{hour12:false})}catch(_){return String(e.ts||'').slice(11,19)}};
+function logRow(e){const c=LVLC[e.level]||'var(--dim)';
+  return `<div class="logrow" data-lvl="${esc(e.level)}" style="display:flex;gap:9px;align-items:baseline;padding:3px 10px;border-bottom:1px solid rgba(255,255,255,.03);font-family:var(--mono);font-size:11px;transition:background .6s">
+    <span style="color:var(--faint);flex:none" title="${esc(e.ts||'')} UTC">${ltime(e)}</span>
+    <span style="color:${c};flex:none;font-size:9px;text-transform:uppercase;width:34px">${esc(e.level)}</span>
+    <span style="color:var(--cyan);flex:none;width:52px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(e.source)}">${esc(e.source)}</span>
+    <span style="color:#b48ead;flex:none;width:120px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:10px" title="${esc((e.project||'—')+' / '+(e.session||'—'))}">${esc(e.project||'')}${e.session?`<span style="color:var(--faint)"> ·${esc(String(e.session).slice(0,6))}</span>`:''}</span>
+    <span style="color:var(--text);flex:none;max-width:210px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(e.event)}</span>
+    <span style="color:var(--faint);flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(e.detail||'')}">${esc(String(e.detail||'').replace(/\s+/g,' '))}</span></div>`;}
 async function loadLogs(){
-  const box=$("#view-logs");box.innerHTML='<div class="loading">reading the logbook…</div>';
-  const d=await api("/api/logs");
+  const box=$("#view-logs");box.innerHTML='<div class="loading">tailing the log…</div>';
+  const d=await api("/api/logs"+(LOG_LVL?("?level="+LOG_LVL):""));
   if(d.error){box.innerHTML=`<div class="warnbox">${esc(d.error)}</div>`;return}
   window.LOG_ERRORS=d.errors||"";ackLogErrors(d);
-  const opRow=o=>`<div class="hit" style="padding:6px 12px;display:flex;gap:12px;align-items:baseline">
-    <span class="pal-kind">${esc(o.kind||'')}</span>
-    <span style="color:var(--dim);font-size:11px;flex:none">${esc(String(o.ts||'').slice(0,19))}</span>
-    <span style="color:var(--faint);font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;flex:1">${esc(String(o.detail||'').replace(/\s+/g,' ').slice(0,170))}</span></div>`;
-  const atRow=a=>`<div class="hit" style="padding:5px 12px;display:flex;gap:10px;align-items:baseline">
-    <span style="color:${a.ok?'var(--green)':'var(--ember)'};flex:none">${a.ok?'✓':'✗'}</span>
-    <span style="color:var(--dim);font-size:11px;flex:none">${esc(String(a.ts||'').slice(0,19))}</span>
-    <span style="font-size:11px;flex:none">${esc(a.provider||'')} · ${esc(a.model||'')}</span>
-    <span style="color:var(--faint);font-size:11px;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(a.reason||'')}</span></div>`;
+  LOG_LAST_EPOCH=(d.events&&d.events.length&&d.events[0].epoch)||0;
+  const bl=d.by_level||{};
+  const lp=(k,lbl)=>`<span class="bf-btn" style="${LOG_LVL===k?'background:var(--phos);color:#04130c;border-color:var(--phos)':''}" onclick="logSetLvl(${k?`'${k}'`:'null'})">${lbl}${k&&bl[k]?' '+bl[k]:''}</span>`;
+  const opRow=o=>`<div class="hit" style="padding:5px 12px;display:flex;gap:12px;align-items:baseline"><span class="pal-kind">${esc(o.kind||'')}</span><span style="color:var(--dim);font-size:11px">${esc(String(o.ts||'').slice(0,19))}</span><span style="color:var(--faint);font-size:11px;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(String(o.detail||'').replace(/\s+/g,' ').slice(0,170))}</span></div>`;
+  const atRow=a=>`<div class="hit" style="padding:5px 12px;display:flex;gap:10px;align-items:baseline"><span style="color:${a.ok?'var(--green)':'var(--ember)'}">${a.ok?'✓':'✗'}</span><span style="color:var(--dim);font-size:11px">${esc(String(a.ts||'').slice(0,19))}</span><span style="font-size:11px">${esc(a.provider||'')} · ${esc(a.model||'')}</span><span style="color:var(--faint);font-size:11px;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(a.reason||'')}</span></div>`;
   box.innerHTML=`
-    <div style="display:flex;gap:10px;align-items:baseline;margin-bottom:14px">
+    <div style="display:flex;gap:10px;align-items:baseline;margin-bottom:10px">
       <h2 style="margin:0;color:var(--phos);font-family:var(--serif)">Logs</h2>
-      <span class="hint">everything fable tracked — operations · card generation · errors</span>
-      <button class="ghost" style="margin-left:auto" onclick="loadLogs()">↻ refresh</button>
-    </div>
-    <div class="genwrap" style="margin-bottom:14px">
-      <b style="color:var(--phos)">operations</b> <span class="hint">prune · slim · surgery · curate · index · search (${d.ops.length})</span>
-      <div class="results" style="margin-top:8px;max-height:34vh;overflow:auto">${d.ops.map(opRow).join("")||'<div class="empty">no ops recorded yet</div>'}</div>
-    </div>
-    <div class="genwrap" style="margin-bottom:14px">
-      <b style="color:var(--phos)">card generation</b> <span class="hint">provider attempts + failure reasons (${d.attempts.length})</span>
-      <div class="results" style="margin-top:8px;max-height:26vh;overflow:auto">${d.attempts.map(atRow).join("")||'<div class="empty">no card attempts yet</div>'}</div>
-    </div>
-    <div class="genwrap">
-      <b style="color:var(--ember)">errors.log</b> <span class="hint">tail</span>
-      <span class="bf-btn" style="float:right" onclick="copyText(this,LOG_ERRORS)" title="copy the full error tail to clipboard">⧉ copy</span>
-      <pre style="margin-top:8px;max-height:28vh;overflow:auto;font-size:10.5px;color:var(--dim);white-space:pre-wrap;word-break:break-all;font-family:var(--mono)">${esc(d.errors||"— clean —")}</pre>
-    </div>`;
+      <span id="loglive" class="hint" style="color:var(--green)">● live</span>
+      <span class="hint">${d.total||0} events · every call · drop · error — in real time, nothing silently swallowed</span>
+      <span class="bf-btn" style="margin-left:auto" id="logpause" onclick="logTogglePause()">⏸ pause</span></div>
+    <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:8px">
+      ${lp(null,'all')}${lp('error','errors')}${lp('warn','warn')}${lp('drop','drops')}${lp('info','info')}${lp('debug','debug')}</div>
+    <div id="logfeed" class="results" style="max-height:48vh;overflow:auto;border:1px solid var(--line);border-radius:6px;background:rgba(0,0,0,.18)">${(d.events||[]).map(logRow).join("")||'<div class="empty">no events yet — activity streams here as it happens</div>'}</div>
+    <details style="margin-top:12px"><summary class="hint" style="cursor:pointer">legacy panels — ops · card attempts · errors.log tail</summary>
+      <div class="genwrap" style="margin-top:8px"><b style="color:var(--phos)">operations</b> <span class="hint">(${(d.ops||[]).length})</span><div class="results" style="margin-top:6px;max-height:24vh;overflow:auto">${(d.ops||[]).map(opRow).join("")||'<div class="empty">none</div>'}</div></div>
+      <div class="genwrap" style="margin-top:8px"><b style="color:var(--phos)">card generation</b> <span class="hint">(${(d.attempts||[]).length})</span><div class="results" style="margin-top:6px;max-height:20vh;overflow:auto">${(d.attempts||[]).map(atRow).join("")||'<div class="empty">none</div>'}</div></div>
+      <div class="genwrap" style="margin-top:8px"><b style="color:var(--ember)">errors.log tail</b> <span class="bf-btn" style="float:right" onclick="copyText(this,LOG_ERRORS)">⧉ copy</span><pre style="margin-top:6px;max-height:22vh;overflow:auto;font-size:10.5px;color:var(--dim);white-space:pre-wrap;word-break:break-all;font-family:var(--mono)">${esc(d.errors||"— clean —")}</pre></div>
+    </details>`;
+  startLogStream();
+}
+function logSetLvl(k){LOG_LVL=k;loadLogs();}
+function logTogglePause(){LOG_PAUSED=!LOG_PAUSED;const b=$("#logpause"),l=$("#loglive");if(b)b.innerHTML=LOG_PAUSED?'▶ resume':'⏸ pause';if(l){l.style.color=LOG_PAUSED?'var(--faint)':'var(--green)';l.innerHTML=LOG_PAUSED?'❚❚ paused':'● live';}}
+function stopLogStream(){if(LOG_ES){try{LOG_ES.close()}catch(_){}LOG_ES=null;}}
+function startLogStream(){
+  stopLogStream();
+  if(!window.EventSource)return;                 // ancient browser → no live tail
+  const es=new EventSource("/api/logs/stream?since="+LOG_LAST_EPOCH+(LOG_LVL?("&level="+LOG_LVL):""));
+  LOG_ES=es;
+  const live=()=>$("#loglive");
+  es.onopen=()=>{const l=live();if(l){l.style.color="var(--green)";l.innerHTML="● live"}};
+  es.onerror=()=>{const l=live();if(l){l.style.color="#e0a83a";l.innerHTML="● reconnecting…"}};
+  es.onmessage=ev=>{
+    if(LOG_PAUSED)return;
+    const l=live();if(l){l.style.color="var(--green)";l.innerHTML="● live · "+new Date().toLocaleTimeString(undefined,{hour12:false});}
+    let evs;try{evs=JSON.parse(ev.data)}catch(_){return}
+    if(!evs||!evs.length)return;
+    LOG_LAST_EPOCH=evs[0].epoch;
+    const feed=$("#logfeed");if(!feed)return;
+    feed.insertAdjacentHTML("afterbegin",evs.map(logRow).join(""));
+    for(const el of [...feed.children].slice(0,evs.length)){el.style.background="rgba(124,224,160,.13)";setTimeout(()=>{el.style.background=""},900);}
+    while(feed.children.length>600)feed.removeChild(feed.lastChild);
+    if(evs.some(e=>e.level==="error"||e.level==="warn")){const dot=$("#log-errdot");if(dot)dot.style.display=""}
+  };
 }
 function copyText(btn,text){navigator.clipboard.writeText(text||"").then(()=>{const o=btn.innerHTML;btn.innerHTML="✓ copied";btn.classList.add("copied");setTimeout(()=>{btn.innerHTML=o;btn.classList.remove("copied")},1200)}).catch(()=>{});}
 let LOG_ACK=+localStorage.getItem("fable-logack")||0;
@@ -1248,7 +1283,8 @@ async function loadGraph(force){
     }));
   }
   const onTypes=GRAPH_TYPES.filter(k=>GRAPH_ON[k]).join(",")||"thread,file";
-  const data=await api("/api/graph",{session:sel.value,types:onTypes,cap:300});
+  const onLevels=Object.keys(GRAPH_LEVELS).filter(k=>GRAPH_LEVELS[k]).join(",")||"down,up";
+  const data=await api("/api/graph",{session:sel.value,types:onTypes,levels:onLevels,cap:300});
   GRAPH_DATA=data;
   ensureGraphToggles();
   drawGraph(data);
@@ -1259,23 +1295,30 @@ document.addEventListener("change",e=>{if(e.target.id==="g-session")loadGraph(tr
 let GRAPH_DATA=null;
 const GRAPH_TYPES=["thread","file","decision","entity","lesson","gotcha","project","rule"];
 const GRAPH_ON={thread:true,file:true,decision:true,project:true,entity:false,lesson:false,gotcha:false,rule:false};
+const GRAPH_LEVELS={down:true,up:true,peer:false};   // peer = file↔file co-change mesh (off = readable tree)
 const GCOLOR={thread:"#ffb454",file:"#6cc7d9",decision:"#7dd87d",entity:"#b48ce0",lesson:"#79c0ff",gotcha:"#ff7b72",project:"#8b949e",rule:"#ffd866"};
 function ensureGraphToggles(){
   if($("#g-toggles"))return;
   const bar=document.createElement("div");
   bar.id="g-toggles";
-  bar.style.cssText="display:flex;gap:14px;align-items:center;margin:6px 0 8px;font-size:11px;color:var(--dim)";
-  bar.innerHTML=GRAPH_TYPES.map(k=>
+  bar.style.cssText="display:flex;gap:14px;align-items:center;margin:6px 0 8px;font-size:11px;color:var(--dim);flex-wrap:wrap";
+  const types=GRAPH_TYPES.map(k=>
     `<label style="cursor:pointer;display:flex;align-items:center;gap:4px">
        <input type="checkbox" ${GRAPH_ON[k]?"checked":""} data-gt="${k}">
-       <span style="color:${GCOLOR[k]||"var(--ember)"}">● ${k}</span></label>`).join("")
-    +`<span style="margin-left:auto">toggle a node type to add/remove · click a node to open/search</span>`;
+       <span style="color:${GCOLOR[k]||"var(--ember)"}">● ${k}</span></label>`).join("");
+  const lvlTip={down:"thread → file/decision","up":"→ project","peer":"file ↔ file co-change mesh"};
+  const levels=`<span style="color:var(--faint);margin-left:6px;border-left:1px solid var(--line);padding-left:12px">edges</span>`
+    +Object.keys(GRAPH_LEVELS).map(k=>
+    `<label style="cursor:pointer;display:flex;align-items:center;gap:4px" title="${lvlTip[k]||k}">
+       <input type="checkbox" ${GRAPH_LEVELS[k]?"checked":""} data-gl="${k}">
+       <span>${k}</span></label>`).join("");
+  bar.innerHTML=types+levels
+    +`<span style="margin-left:auto">node types + edge levels · <b>peer</b> = file co-change (try with just <b>file</b> on)</span>`;
   const svg=document.getElementById("graphsvg");
   svg.parentNode.insertBefore(bar,svg);
   bar.addEventListener("change",e=>{
-    const k=e.target.dataset.gt;if(!k)return;
-    GRAPH_ON[k]=e.target.checked;
-    loadGraph(true);          // re-fetch with the new type lens (server-side)
+    if(e.target.dataset.gt){GRAPH_ON[e.target.dataset.gt]=e.target.checked;loadGraph(true);return;}
+    if(e.target.dataset.gl){GRAPH_LEVELS[e.target.dataset.gl]=e.target.checked;loadGraph(true);return;}
   });
 }
 function drawGraph(raw){
@@ -1287,9 +1330,8 @@ function drawGraph(raw){
     const s=l.source.id||l.source,t=l.target.id||l.target;
     return GRAPH_ON[l.kind]!==false&&ids.has(s)&&ids.has(t);
   }).map(l=>Object.assign({},l,{source:l.source.id||l.source,target:l.target.id||l.target}));
-  const linked=new Set();
-  links.forEach(l=>{linked.add(l.source);linked.add(l.target)});
-  nodes=nodes.filter(n=>linked.has(n.id));
+  // keep EVERY selected node — isolated ones (a single-type view, or a file with
+  // no co-change in the current lens) must still render, not vanish into blank.
   const data={nodes,links};
   const svg=d3.select("#graphsvg");svg.selectAll("*").remove();
   const W=svg.node().clientWidth,H=svg.node().clientHeight;
@@ -1300,7 +1342,7 @@ function drawGraph(raw){
   // not drag the whole graph to the middle — normalize pull by degree
   const deg={};
   data.links.forEach(l=>{deg[l.source]=(deg[l.source]||0)+1;deg[l.target]=(deg[l.target]||0)+1});
-  const R=d=>d.group==="thread"?Math.min(16,5+Math.sqrt((d.tokens||10)/60)):d.group==="tag"?8+Math.min(13,(d.df||1)*1.5):4+Math.min(8,(d.df||1));
+  const R=d=>d.group==="thread"?5+Math.min(11,Math.sqrt((d.df||0)*6)):4+Math.min(8,(d.df||1));
   const sim=d3.forceSimulation(data.nodes)
     .force("link",d3.forceLink(data.links).id(d=>d.id)
       .distance(l=>l.kind==="citation"?70:l.kind==="semantic"?90:120)
@@ -1330,7 +1372,7 @@ function drawGraph(raw){
     .attr("stroke-width",d=>d.group==="tag"?2.4:1.6)
     .on("mouseover",(e,d)=>tip.style("display","block")
       .html(d.group==="thread"
-        ?`<b>${esc(d.label)}</b><br>${d.turns||"?"} turns · ~${fmt(d.tokens)} tok · ${esc(d.type||"")}`
+        ?`<b>${esc(d.label)}</b><br>conversation · touched ${d.df||0} file(s) here`+(d.total_degree&&d.total_degree>(d.df||0)?`<br><span style="opacity:.7">${d.total_degree} total - rest outside this view</span>`:"")+"<br>click → open thread"
         :`<b>${esc(d.label)}</b><br>${esc(d.group)} · in ${d.df||"?"} threads`
          +(d.group==="file"?"<br>click → file time-travel":"")))
     .on("mousemove",e=>tip.style("left",(e.clientX+14)+"px").style("top",(e.clientY+8)+"px"))
@@ -1351,7 +1393,7 @@ function drawGraph(raw){
       .on("drag",(e,d)=>{d.fx=e.x;d.fy=e.y})
       .on("end",(e,d)=>{if(!e.active)sim.alphaTarget(0);d.fx=null;d.fy=null}));
   const label=g.append("g").selectAll("text")
-    .data(data.nodes.filter(d=>d.group!=="thread"||d.tokens>800)).join("text")
+    .data(data.nodes.filter(d=>(d.df>=1||data.nodes.length<=60))).join("text")
     .attr("class","glabel").text(d=>{const t=String(d.label||d.id||"");return t.length>26?t.slice(0,25)+"…":t});
   sim.on("tick",()=>{
     // soft containment: nothing escapes the viewport; NaN/zero-size
@@ -1404,7 +1446,14 @@ async function applyPruneCategories(){
   rep.innerHTML='<span class="loading" style="padding:0">sealing → slimming → reindexing…</span>';
   const r=await fetch("/api/prune/slim",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({session,confirm:true,categories:keys})}).then(x=>x.json());
   if(r.error){rep.innerHTML=`<span class="warnbox" style="margin:0">${esc(r.error)}</span>`;return}
-  rep.innerHTML=`<span style="color:var(--green)">✓ slimmed ${fmt(r.blocks_slimmed)} blocks · sealed v${r.version} · resume the session in Claude Code</span>`;
+  // apply_session returns {ok, blocks_slimmed, fat_synced, backup, reindexed}.
+  // This used to read r.version and render "sealed vundefined": the slimmer was
+  // migrated to the fat-parity model (the append-only vault IS the backup, so
+  // nothing is sealed and no version number exists) and this message was missed.
+  // ok:false means the categories had nothing to reclaim — say that, don't claim
+  // a slim that never happened.
+  if(!r.ok){rep.innerHTML=`<span class="warnbox" style="margin:0">${esc(r.reason||"nothing to slim in those categories")}</span>`;return}
+  rep.innerHTML=`<span style="color:var(--green)">✓ slimmed ${fmt(r.blocks_slimmed)} blocks · full-fat vault synced — fully recoverable · resume the session in Claude Code</span>`;
   loadPruneCategories();
 }
 async function initPrune(){
@@ -1417,8 +1466,47 @@ async function initPrune(){
     sel.appendChild(o);
   }));
   sel.addEventListener("change",previewPrune);
+  refreshPruneMute();
+}
+/* prune-tab mute: the same control V2 has beside its session picker, so the
+   two dashboards answer "mute this session" identically. State is re-read from
+   /api/mute rather than assumed, and a global or FABLE_MUTE mute is reported
+   instead of being silently overridden by a per-session toggle. */
+let PR_MUTE=null;
+async function refreshPruneMute(){
+  const btn=$("#pr-mute"); if(!btn)return;
+  PR_MUTE=await api("/api/mute").catch(()=>null);
+  const sid=$("#pr-session")?.value||"";
+  if(!PR_MUTE){btn.textContent="mute session";return}
+  if(PR_MUTE.env||PR_MUTE.global){
+    btn.textContent="muted globally";
+    btn.style.color="var(--ember)";
+    btn.title=PR_MUTE.env?"FABLE_MUTE=1 was set at launch - relaunch claude without it to lift"
+                         :"the global Run cold switch in Settings is on - lift it there";
+    return;
+  }
+  const on=(PR_MUTE.sessions||[]).indexOf(sid)>=0;
+  btn.textContent=on?"🔇 muted - unmute":"mute session";
+  btn.style.color=on?"var(--ember)":"";
+  btn.title=on?"This session runs cold: no injected memory, recall tools and CLI refuse. Capture is unaffected."
+              :"Run this session cold. Capture keeps running, so nothing is lost.";
+}
+async function togglePruneMute(){
+  const sid=$("#pr-session")?.value;
+  if(!sid){alert("pick a session first");return}
+  if(PR_MUTE&&(PR_MUTE.env||PR_MUTE.global)){
+    alert(PR_MUTE.env?"Muted by FABLE_MUTE at launch - relaunch claude without it."
+                     :"Muted globally - lift it in Settings › Run cold.");
+    return;
+  }
+  const on=!((PR_MUTE&&PR_MUTE.sessions||[]).indexOf(sid)>=0);
+  const r=await fetch("/api/mute",{method:"POST",headers:{"Content-Type":"application/json"},
+    body:JSON.stringify({session_id:sid,on})}).then(x=>x.json()).catch(()=>({error:"request failed"}));
+  if(r&&r.error)alert("⚠ "+r.error);
+  refreshPruneMute();
 }
 async function previewPrune(){
+  refreshPruneMute();
   const session=$("#pr-session").value;if(!session)return;
   const box=$("#p-report");
   box.innerHTML='<span class="loading" style="padding:0">scanning…</span>';
@@ -1862,6 +1950,46 @@ async function saveSettings(){
     body:JSON.stringify(body)}).then(x=>x.json());
   if(r.error)alert(r.error);else loadSettings();
 }
+/* ── mute (run cold) ──
+   POST /api/mute with no session_id toggles the GLOBAL marker; with one it
+   toggles that session only. loadSettings() re-reads the authoritative state
+   afterwards rather than guessing from the response, because a session-scoped
+   POST returns SESSION-scoped muted/reason and rendering those as the global
+   switch would show "everything muted" when one session is. */
+async function postMute(body){
+  const r=await fetch("/api/mute",{method:"POST",headers:{"Content-Type":"application/json"},
+    body:JSON.stringify(body)}).then(x=>x.json()).catch(()=>({error:"request failed"}));
+  if(r&&r.error)alert("⚠ "+r.error);
+  loadSettings();
+  return r;
+}
+async function applyMuteAll(){ await postMute({on:$("#mu-all").checked}); }
+async function muteSession(){
+  const id=$("#mu-sess")?.value;
+  if(!id){alert("no session selected");return;}
+  await postMute({session_id:id,on:true});
+}
+async function unmuteSession(id){ await postMute({session_id:id,on:false}); }
+async function applyProxy(){
+  const on=$("#px-on").checked;
+  const port=parseInt($("#px-port").value)||undefined;
+  const auto=$("#px-auto")?.checked??true;
+  const shortcircuit=$("#px-sc")?.checked??false;
+  $("#px-warn").textContent="";
+  const r=await fetch("/api/proxy",{method:"POST",headers:{"Content-Type":"application/json"},
+    body:JSON.stringify({on,port,auto,shortcircuit})}).then(x=>x.json());
+  if(r.error)$("#px-warn").textContent="⚠ "+r.error;
+  loadSettings();
+}
+let pxProbeTimer=null;
+function probeProxyPort(){clearTimeout(pxProbeTimer);pxProbeTimer=setTimeout(async()=>{
+  const port=parseInt($("#px-port").value);const w=$("#px-warn");if(!w)return;
+  if(!port){w.textContent="";return}
+  const r=await api("/api/proxy",{port});
+  if(r.check_port_status==="conflict")
+    w.innerHTML=`⚠ port ${port} is in use — <a onclick="document.getElementById('px-port').value=${r.suggested_port};probeProxyPort()" style="color:var(--phos);cursor:pointer">use ${r.suggested_port}</a>, or leave auto-pick on`;
+  else w.textContent="";
+},300)}
 async function saveVault(){
   const vault=$("#set-vault").value.trim();if(!vault)return;
   const r=await fetch("/api/setup",{method:"POST",
@@ -2084,6 +2212,20 @@ function refreshTriage(){
   if($("#view-triage")&&$("#view-triage").style.display!=="none")loadTriage();
   else if($("#dash-tags"))loadTagPanel();
 }
+const FRICTION_KIND={missed:"agent missed / forgot something",stopped:"you stopped or redirected",wrong:"agent was wrong",should_have:"agent should have done X",redirect:"you redirected the approach"};
+async function loadFriction(){
+  const view=$("#view-friction");
+  const d=await api("/api/friction").catch(()=>({friction:[],total:0,by_kind:[]}));
+  const fr=(d&&d.friction)||[];
+  const sum=(d.by_kind||[]).map(([k,n])=>`<span class="badge" style="border-color:var(--ember);color:var(--ember)">${esc(FRICTION_KIND[k]||k)} <b>${n}</b></span>`).join(" ");
+  view.innerHTML=`<div style="margin-bottom:12px"><b style="color:var(--phos);font:600 16px var(--serif)">Friction</b><span class="hint"> · ${d.total||0} moments you corrected the agent — the raw signal for workflow rules</span></div>
+    <div class="genwrap" style="margin-bottom:14px">${sum||'<span class="hint">no friction detected</span>'}</div>
+    <div class="results">${fr.map(f=>`<div class="hit" onclick="openThread('${esc(f.prompt_id)}')" style="cursor:pointer">
+      <div class="row1"><span class="badge" style="border-color:var(--ember);color:var(--ember)">⚠ ${esc(FRICTION_KIND[f.kind]||f.kind)}</span> <span class="hint">${esc(f.project||"")} · ${esc((f.ts||"").slice(0,10))}</span></div>
+      <div class="summary" style="margin-top:4px;font-style:italic">"${esc(f.snippet)}"</div>
+    </div>`).join("")||'<div class="empty">no corrections found</div>'}</div>`;
+}
+
 /* ── Rules tab: auto-mined directive-rules (rules.py) ── */
 let RULES_DATA=null, RULES_F={status:null,src:null};
 const RSTAT={candidate:["○","var(--cyan)"],active:["✓","var(--green)"],
@@ -2104,6 +2246,87 @@ async function rulesRecluster(){
   $("#view-rules").innerHTML='<div class="loading">re-clustering from the latest cards…</div>';
   await fetch("/api/rules/recluster",{method:"POST"}).then(r=>r.json());
   RULES_DATA=await api("/api/rules?all=1"); renderRules();
+}
+// ── Skills lens — recurring-procedure candidates → /skill-creator ────────────
+let SKILLS_DATA=null;
+const SK_STAT={candidate:["◇","var(--cyan)"],approved:["✓","var(--phos)"],drafted:["✦","#b48ead"],rejected:["✗","var(--faint)"]};
+async function loadSkills(){
+  const v=$("#view-skills");
+  if(!SKILLS_DATA)v.innerHTML='<div class="loading">loading skill candidates…</div>';
+  SKILLS_DATA=await api("/api/skills").catch(()=>null);
+  renderSkills();
+}
+async function skillsDetect(){
+  $("#view-skills").innerHTML='<div class="loading">detecting recurring procedures across the whole corpus (~90s)…</div>';
+  await fetch("/api/skills/detect",{method:"POST"}).then(r=>r.json());
+  let n=0; const iv=setInterval(async()=>{n++;SKILLS_DATA=await api("/api/skills").catch(()=>SKILLS_DATA);renderSkills();if(n>=18)clearInterval(iv);},6000);
+}
+async function skillTriage(slug,status){
+  await fetch("/api/skills/triage",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({slug,status})}).then(r=>r.json());
+  SKILLS_DATA=await api("/api/skills"); renderSkills();
+}
+async function skillBuild(slug,btn){
+  if(!confirm("Draft a SKILL.md with headless Claude from this brief?\nWrites ~/.claude/skills/"+slug+"/SKILL.md — a DRAFT (refine it with /skill-creator in a live session). Uses the claude-cli provider."))return;
+  btn.textContent='✦ building…';
+  await fetch("/api/skills/build",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({slug})}).then(r=>r.json());
+  let n=0; const iv=setInterval(async()=>{n++;SKILLS_DATA=await api("/api/skills").catch(()=>SKILLS_DATA);renderSkills();const c=((SKILLS_DATA&&SKILLS_DATA.candidates)||[]).find(x=>x.slug===slug);if((c&&c.status==='drafted')||n>=24)clearInterval(iv);},5000);
+}
+async function skillBrief(slug,btn){
+  const card=btn.closest('.skillcard'), pre=card.querySelector('.skillbrief');
+  if(pre.dataset.open==='1'){pre.style.display='none';pre.dataset.open='0';btn.textContent='brief ▾';return;}
+  pre.textContent='loading…';pre.style.display='';pre.dataset.open='1';btn.textContent='brief ▴';
+  const d=await api("/api/skills/brief?slug="+encodeURIComponent(slug));
+  pre.textContent=d.brief||'(no brief)'; card._brief=d.brief||'';
+}
+async function skillCopy(slug,btn){
+  let b=btn.closest('.skillcard')._brief;
+  if(!b){const d=await api("/api/skills/brief?slug="+encodeURIComponent(slug));b=d.brief||'';btn.closest('.skillcard')._brief=b;}
+  try{await navigator.clipboard.writeText("Use the skill-creator skill to author a SKILL.md from this fable brief:\n\n"+b);btn.textContent='✓ copied';}
+  catch(_){btn.textContent='copy failed';}
+  setTimeout(()=>btn.textContent='⧉ copy brief',1600);
+}
+function skAgo(ts){
+  try{const dd=Math.floor((Date.now()-new Date(ts).getTime())/86400000);
+    if(dd<1)return 'today'; if(dd<30)return dd+'d ago';
+    const mo=Math.floor(dd/30); return mo<12?mo+'mo ago':Math.floor(mo/12)+'y ago';
+  }catch(_){return (ts||'').slice(0,10);}
+}
+function renderSkills(){
+  const v=$("#view-skills"), d=SKILLS_DATA;
+  if(!d){v.innerHTML='<div class="empty">could not load skills</div>';return;}
+  const cands=d.candidates||[];
+  let h=`<div style="padding:12px 14px"><div style="display:flex;gap:10px;align-items:center;margin-bottom:13px">
+    <span class="bf-btn" onclick="skillsDetect()" style="background:var(--phos);color:#04130c;border-color:var(--phos)">⟳ Detect skills</span>
+    <span style="color:var(--faint);font-size:12px">${cands.length} recurring-procedure candidate(s) — global, usable by any project. fable briefs → /skill-creator authors.</span></div>`;
+  if(!cands.length){v.innerHTML=h+'<div class="empty">no candidates yet — click <b>Detect</b> (a ~90s pass over the whole corpus)</div></div>';return;}
+  for(const c of cands){
+    const s=SK_STAT[c.status]||SK_STAT.candidate;
+    const projs=(c.project||'').split(',').filter(Boolean);
+    const projChips=projs.map(p=>`<span class="bf-btn" style="padding:1px 8px;font-size:10px;border-color:var(--cyan);color:var(--cyan);cursor:default" title="source project — is this proven, finished work you'd reuse?">⌂ ${esc(p)}</span>`).join(' ');
+    const files=(c.files&&c.files.length?c.files:c.core_files)||[];
+    const fileChips=files.slice(0,6).map(f=>`<span class="bf-btn" style="padding:1px 7px;font-size:10px;cursor:default" title="${esc(f)}">${esc(f.split('/').slice(-2).join('/'))}</span>`).join(' ')+(files.length>6?` <span style="color:var(--faint);font-size:10px">+${files.length-6}</span>`:'');
+    const ok=String(c.outcome||'').toLowerCase()==='success'?['✓','var(--phos)']:['•','var(--faint)'];
+    h+=`<div class="skillcard genwrap" data-slug="${esc(c.slug)}" style="margin-bottom:9px;padding:11px 13px">
+      <div style="display:flex;align-items:baseline;gap:10px;flex-wrap:wrap">
+        <span style="font-weight:600;color:var(--text)">${esc(c.title)}</span>
+        <span style="color:#b48ead;font-size:11px">×${c.recurrence} · ${c.session_count} sessions · cons ${c.consistency}</span>
+        <span style="color:${s[1]};font-size:10px;text-transform:uppercase;margin-left:auto">${s[0]} ${esc(c.status)}</span></div>
+      <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin:8px 0 3px">
+        <span style="color:var(--dim);font-size:10px;letter-spacing:.04em">SOURCE</span>${projChips}
+        <span style="color:${ok[1]};font-size:10px" title="representative thread outcome">${ok[0]} ${esc(c.outcome||'n/a')}</span>
+        ${c.last_seen?`<span style="color:var(--faint);font-size:10px">· last seen ${skAgo(c.last_seen)}</span>`:''}</div>
+      <div style="display:flex;gap:5px;flex-wrap:wrap;align-items:center;margin:3px 0 2px">
+        <span style="color:var(--dim);font-size:10px;letter-spacing:.04em">FILES</span>${fileChips}</div>
+      <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:9px">
+        <span class="bf-btn" onclick="skillBrief('${esc(c.slug)}',this)">brief ▾</span>
+        <span class="bf-btn" onclick="skillCopy('${esc(c.slug)}',this)">⧉ copy brief</span>
+        <span class="bf-btn" onclick="skillBuild('${esc(c.slug)}',this)" title="headless Claude drafts the SKILL.md">✦ build draft with Claude</span>
+        <span class="bf-btn" onclick="skillTriage('${esc(c.slug)}','approved')" style="border-color:var(--phos);color:var(--phos)">✓ approve</span>
+        <span class="bf-btn" onclick="skillTriage('${esc(c.slug)}','rejected')">✕ reject</span></div>
+      <pre class="skillbrief" data-open="0" style="display:none;white-space:pre-wrap;font-family:var(--mono);font-size:11px;line-height:1.5;background:rgba(0,0,0,.22);padding:11px;border-radius:6px;margin:9px 0 0;max-height:340px;overflow:auto"></pre>
+    </div>`;
+  }
+  v.innerHTML=h+`</div>`;
 }
 function renderRules(){
   const v=$("#view-rules"), d=RULES_DATA, f=RULES_F;
@@ -2131,9 +2354,26 @@ function renderRules(){
         ${r.status!=='muted'?`<span class="bf-btn" title="mute (keep, don't inject)" onclick="ruleTriage(${r.id},'mute')">◌</span>`:''}
         ${r.status!=='rejected'?`<span class="bf-btn" title="reject (never resurface)" onclick="ruleTriage(${r.id},'reject')" style="color:var(--ember)">✗</span>`:''}
       </div></div>`;};
+  // Falter map — the cross-session corrections you keep REPEATING that are NOT
+  // active yet (the open loop). Session-spread first; one tap activates → it
+  // injects every session. Computed from the same rules data, reuses ruleTriage.
+  const falters=d.rules.filter(r=>r.session_count>=2 && r.occurrence_count>=2 && !['active','rejected','muted'].includes(r.status))
+    .sort((a,b)=>(b.session_count-a.session_count)||(b.occurrence_count-a.occurrence_count)).slice(0,8);
+  const nActive=d.rules.filter(r=>r.session_count>=2 && r.status==='active').length;
+  const falterBanner=falters.length?`
+    <div class="genwrap" style="margin:0 0 14px;padding:12px 14px;border-left:3px solid var(--ember)">
+      <div style="color:var(--ember);font:600 14px var(--serif)">⚠ Falter map — recurring corrections not yet active</div>
+      <div class="hint" style="margin:3px 0 9px">${falters.length} cross-session falter${falters.length>1?'s':''} you keep repeating ${falters.length>1?'are':'is'} NOT being fed back (${nActive} active). One tap → injected every session.</div>
+      ${falters.map(r=>`<div style="display:flex;align-items:center;gap:10px;padding:5px 0;border-top:1px solid var(--line)">
+        <span class="bf-btn" title="activate → standing rule injected every session" onclick="ruleTriage(${r.id},'approve')" style="color:var(--green);white-space:nowrap">✓ activate</span>
+        <span style="flex:1;min-width:0;color:var(--text);font-size:12px">${esc(r.display_text||r.canonical_text)}</span>
+        <span class="hint" style="white-space:nowrap">${r.session_count} sess · ${r.occurrence_count}×</span>
+      </div>`).join("")}
+    </div>`:'';
   v.innerHTML=`<div style="margin-bottom:12px"><b style="color:var(--phos);font:600 16px var(--serif)">Rules</b>
       <span class="hint"> · repeated directives, learnings &amp; gotchas — <span style="color:var(--phos)">✦ threshold-met</span> float to the top; approve ANY (even below threshold) to make it stick, and choose its inject scope</span>
       <span class="bf-btn" style="float:right" onclick="rulesRecluster()">↻ re-cluster</span></div>
+    ${falterBanner}
     <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:8px">
       ${pill(null,'all')}${pill('candidate','candidates')}${pill('active','active')}${pill('muted','muted')}${pill('rejected','rejected')}${pill('subthreshold','below threshold')}</div>
     <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:12px">
@@ -2757,6 +2997,17 @@ async function exportThread(id,fmt){
 async function loadSettings(){
   const cfg=await api("/api/settings");
   const facts=await api("/api/facts");
+  const px=await api("/api/proxy");
+  // mute: global switch + per-session markers. The session list comes from
+  // /api/projects (the same tree the sidebar uses) so a session can be picked
+  // by name rather than pasted as a uuid.
+  const mu=await api("/api/mute").catch(()=>({muted:false,env:false,global:false,sessions:[]}));
+  const _mp=await api("/api/projects").catch(()=>[]);
+  const muSessList=[].concat(...(Array.isArray(_mp)?_mp:[]).map(p=>(p.sessions||[])
+    .filter(s=>!s.visiting).map(s=>({id:s.session_id,label:(p.project||"")+" · "+(s.title||String(s.session_id||"").slice(0,8))}))));
+  const muSeen={}; const muOpts=muSessList.filter(s=>s.id&&!muSeen[s.id]&&(muSeen[s.id]=1))
+    .map(s=>`<option value="${esc(s.id)}">${esc(s.label)}</option>`).join("");
+  const muNameOf=id=>{const m=muSessList.find(s=>s.id===id);return m?m.label:String(id).slice(0,8);};
   const dot=ok=>`<span style="color:${ok?"var(--green)":"var(--ember)"}">●</span>`;
   $("#view-settings").innerHTML=`
   <div class="genwrap" style="margin-bottom:18px">
@@ -2770,6 +3021,37 @@ async function loadSettings(){
       ${dot(cfg.providers["claude-cli"])} claude-cli
       <button class="ghost" onclick="saveSettings()">save keys</button>
     </div>
+  </div>
+  <div class="genwrap" style="margin-bottom:18px">
+    <b style="color:var(--phos)">Claude Code agent (proxy)</b>
+    <i class="info" data-tip="Routes the claude CLI through fable's local proxy: lean system prompt, fable tools promoted, Claude Memory Protocol injected — subscription billing kept, every flag intact. OFF = pristine standard claude. Tip: toggle from a plain terminal; a claude session already running hot-reloads settings.json and may blip."></i>
+    <div style="display:flex;gap:12px;margin-top:10px;align-items:center;flex-wrap:wrap">
+      <label style="font-size:13px;color:var(--text);cursor:pointer"><input type="checkbox" id="px-on" ${px.proxy_on?"checked":""} onchange="applyProxy()" style="accent-color:var(--phos)"> ${px.proxy_on?"<b style='color:var(--green)'>ON</b>":"off"}</label>
+      ${px.proxy_on?`<span style="font-size:12px;color:${px.daemon_running?"var(--green)":"var(--ember)"}">● daemon ${px.daemon_running?"running":"down"}</span>`:""}
+      <span style="font-size:12px;color:var(--dim)">port <input type="number" id="px-port" value="${px.port}" oninput="probeProxyPort()" style="width:66px;background:var(--ink3);border:1px solid var(--line);color:var(--text);padding:4px 6px;border-radius:4px"></span>
+      <label style="font-size:12px;color:var(--dim);cursor:pointer"><input type="checkbox" id="px-auto" checked> auto-pick if busy</label>
+      <label style="font-size:12px;color:var(--dim);cursor:pointer" title="Block Claude Code's hidden security-monitor Opus calls — proxy emits a local ALLOW verdict, no upstream call. Stops the monitor token burn."><input type="checkbox" id="px-sc" ${px.shortcircuit_monitor?"checked":""} onchange="applyProxy()" style="accent-color:var(--phos)"> block security monitor</label>
+      <button class="ghost" onclick="applyProxy()">apply</button>
+    </div>
+    <div id="px-warn" style="margin-top:8px;font-size:12px;color:var(--ember)"></div>
+    <div class="hint" style="margin-top:6px">${px.settings_base_url?`claude → <b style="color:var(--phos)">${esc(px.settings_base_url)}</b> · dashboard auto-starts alongside`:"claude runs direct (proxy off)"}</div>
+  </div>
+  <div class="genwrap" style="margin-bottom:18px">
+    <b style="color:var(--phos)">Run cold (mute recall)</b>
+    <i class="info" data-tip="Stops fable injecting memory and makes its recall tools refuse - for an unbiased evaluation, a clean-room reproduction, or a second opinion that must not be anchored. Capture is UNAFFECTED: the muted work is still recorded verbatim and searchable the moment you lift it. Per session = that session only. Global = every session AND sub-agents (sub-agents share the parent's session id, so only the global switch reaches them)."></i>
+    <div style="display:flex;gap:12px;margin-top:10px;align-items:center;flex-wrap:wrap">
+      <label style="font-size:13px;color:var(--text);cursor:pointer"><input type="checkbox" id="mu-all" ${mu.global?"checked":""} ${mu.env?"disabled":""} onchange="applyMuteAll()" style="accent-color:var(--ember)"> ${mu.global?"<b style='color:var(--ember)'>EVERY SESSION MUTED</b>":"global mute off"}</label>
+      ${mu.env?`<span style="font-size:12px;color:var(--ember)">FABLE_MUTE=1 was set at launch - relaunch claude without it to lift</span>`:`<span style="font-size:12px;color:var(--dim)">global also silences sub-agents</span>`}
+    </div>
+    <div style="display:flex;gap:8px;margin-top:12px;align-items:center;flex-wrap:wrap">
+      <select id="mu-sess" style="flex:1;min-width:220px;max-width:520px;background:var(--ink3);border:1px solid var(--line);color:var(--text);padding:6px 8px;border-radius:4px">${muOpts||`<option value="">no sessions indexed yet</option>`}</select>
+      <button class="ghost" onclick="muteSession()">mute this session</button>
+    </div>
+    <div id="mu-list" style="margin-top:10px">${(mu.sessions||[]).length?(mu.sessions||[]).map(id=>
+      `<div style="padding:3px 0;color:var(--dim);display:flex;gap:8px;align-items:center">
+         <span style="color:var(--ember)">🔇</span><span style="flex:1;min-width:0">${esc(muNameOf(id))}</span>
+         <button class="ghost" onclick="unmuteSession('${esc(id)}')">unmute</button>
+       </div>`).join(""):`<div class="hint">no session is individually muted</div>`}</div>
   </div>
   <div class="genwrap" style="margin-bottom:18px">
     <b style="color:var(--phos)">Remembered facts</b>

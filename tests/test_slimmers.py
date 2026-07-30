@@ -103,5 +103,82 @@ class TestSlimmers(unittest.TestCase):
         self.assertEqual(out[1]["message"]["content"][0]["thinking"], "y")  # signed kept
 
 
+class TestApplySessionFatModel(unittest.TestCase):
+    """The per-category slim is durable via the immutable full-fat vault, NOT a
+    v0/vN seal — regression for the 2026-06-27 apply_session migration. Mirrors
+    test_prune's fat-isolation fixture."""
+
+    def setUp(self):
+        import os
+        import tempfile
+        self.dir = tempfile.mkdtemp()
+        self._fat = os.environ.get("FABLE_FAT")
+        os.environ["FABLE_FAT"] = os.path.join(self.dir, "fat")
+
+    def tearDown(self):
+        import os
+        import shutil
+        if self._fat is None:
+            os.environ.pop("FABLE_FAT", None)
+        else:
+            os.environ["FABLE_FAT"] = self._fat
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def test_apply_session_syncs_fat_writes_no_seal(self):
+        import glob
+        import json
+        import os
+        from fable.indexer import index_vault
+        from fable.extract import fts_extract_fn
+        from fable.slimmers import apply_session
+        from fable.recall import get_block
+        from tests.helpers import (rec, tool_use_block, tool_result_block,
+                                   write_jsonl)
+        # a transcript that reads the same file twice (the earlier read is the
+        # duplicate the slimmer stubs; the latest survives)
+        a = rec("a", "p1", None, "user", "2026-06-01T00:00:01Z", text="go")
+        b = rec("b", "p1", "a", "assistant", "2026-06-01T00:00:02Z", text="read")
+        b["message"]["content"].append(
+            tool_use_block("r1", "Read", {"file_path": "/x.py"}))
+        c = rec("c", "p1", "b", "user", "2026-06-01T00:00:03Z")
+        c["message"]["content"] = [tool_result_block("r1", "OLD " * 50)]
+        d = rec("d", "p1", "c", "assistant", "2026-06-01T00:00:04Z", text="re")
+        d["message"]["content"].append(
+            tool_use_block("r2", "Read", {"file_path": "/x.py"}))
+        e = rec("e", "p1", "d", "user", "2026-06-01T00:00:05Z")
+        e["message"]["content"] = [tool_result_block("r2", "NEW")]
+        live = write_jsonl(os.path.join(self.dir, "test-session.jsonl"),
+                           [a, b, c, d, e])
+        dbpath = os.path.join(self.dir, "fable.db")
+        index_vault(dbpath, [], live_file=live, extract_fn=fts_extract_fn)
+
+        rep = apply_session(live, ["dup_reads"], db_path=dbpath)
+
+        # it slimmed the earlier duplicate read
+        self.assertTrue(rep["ok"])
+        self.assertGreaterEqual(rep["blocks_slimmed"], 1)
+        # NEW model: reports fat_synced, NEVER a seal version/path
+        self.assertIn("fat_synced", rep)
+        self.assertNotIn("version", rep)
+        self.assertNotIn("sealed", rep)
+        # NO v0/vN seal written ANYWHERE under the workdir (vault or fat)
+        self.assertFalse(glob.glob(
+            os.path.join(self.dir, "**", "v0-raw.jsonl"), recursive=True))
+        self.assertFalse(glob.glob(
+            os.path.join(self.dir, "**", "v*-pruned.jsonl"), recursive=True))
+        # the fat exists and is the reported backup
+        self.assertTrue((rep.get("backup") or "").endswith(".jsonl"))
+        self.assertTrue(glob.glob(
+            os.path.join(os.environ["FABLE_FAT"], "**", "*.jsonl"),
+            recursive=True))
+        # the slimmed live stubbed the old read...
+        live_c = next(o for o in (json.loads(ln) for ln in open(live))
+                      if o.get("uuid") == "c")
+        self.assertEqual(live_c["message"]["content"][0]["content"],
+                         "[fable: slimmed — recover from the vault]")
+        # ...but recall returns the FULL original from the fat (gen -1 wins)
+        self.assertIn("OLD", json.dumps(json.loads(get_block(dbpath, "c"))))
+
+
 if __name__ == "__main__":
     unittest.main()

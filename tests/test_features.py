@@ -205,10 +205,24 @@ class TestNewApi(Base):
             self.assertEqual(status, 200)
             self.assertTrue(diff["identical"])
 
-            status, graph = self.req(httpd, "GET", "/api/graph")
+            # the v3 graph is a provenance skeleton: a thread is a node only if
+            # it has file touches or a card. Give p1 a card, then build + scope.
+            from fable.cards import parse_card, store_card
+            from fable import graph as _graph
+            conn = fdb.connect(self.dbpath)
+            store_card(conn, "p1", parse_card(json.dumps({
+                "title": "zigzag pivot", "type": "decision",
+                "topics": ["zigzag"], "decisions": ["use fractal pivots"],
+                "files": ["zigzag.pine"], "outcome": "done", "summary": "s"})),
+                source="test", model="t")
+            conn.commit()
+            conn.close()
+            _graph.build_edges(self.dbpath)        # serve builds this periodically
+            status, graph = self.req(httpd, "GET",
+                                     "/api/graph?session=test-session")
             self.assertEqual(status, 200)
             ids = {n["id"] for n in graph["nodes"]}
-            self.assertIn("p1", ids)
+            self.assertIn("thread:p1", ids)        # v3 ids are type-prefixed
             self.assertTrue(any(n["group"] != "thread"
                                 for n in graph["nodes"]))
 

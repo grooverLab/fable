@@ -231,6 +231,110 @@ def cmd_costs(args):
     return 0
 
 
+def cmd_fat(args):
+    """Full-fat store integrity: verify · snapshot (compressed backup) ·
+    restore · sync. `verify` exits non-zero if anything is corrupt or missing."""
+    import json
+    from fable import fat
+    if args.action == "snapshot":
+        print(json.dumps(fat.snapshot(args.db), indent=2))
+    elif args.action == "restore":
+        if not args.session:
+            print("--session required for restore")
+            return 2
+        print(json.dumps(fat.restore(args.db, args.session), indent=2))
+    elif args.action == "sync":
+        print(json.dumps(fat.sync_all(args.db), indent=2))
+    elif args.action == "reindex":
+        # repair drifted DB offset pointers from the fat files (read-only on disk)
+        print(json.dumps(fat.reindex(args.db), indent=2))
+    else:  # verify
+        rep = fat.verify(args.db)
+        print(json.dumps(rep, indent=2))
+        return 0 if rep["corrupt"] == 0 and rep["file_missing"] == 0 else 1
+    return 0
+
+
+def cmd_skills(args):
+    """Skills from history: detect (cluster the corpus into recurring-procedure
+    candidates) · list · brief <slug> (the /skill-creator input) · approve/reject
+    <slug>. fable sources the brief; /skill-creator authors the SKILL.md."""
+    import json
+    from fable import skills
+    db = args.db
+    if args.action == "detect":
+        cands = skills.detect_candidates(db)
+        print("detected %d skill candidate(s):" % len(cands))
+        for c in cands:
+            print("  %-46s %dx/%ds cons=%.2f  [%s]"
+                  % (c["slug"], c["recurrence"], c["sessions"],
+                     c["consistency"], c["project"]))
+    elif args.action == "brief":
+        if not args.slug:
+            print("slug required: fable skills brief <slug>")
+            return 2
+        b = skills.skill_brief(db, args.slug)
+        print(b if b else "no candidate: %s" % args.slug)
+        return 0 if b else 1
+    elif args.action in ("approve", "reject"):
+        if not args.slug:
+            print("slug required: fable skills %s <slug>" % args.action)
+            return 2
+        print(json.dumps(skills.set_status(
+            db, args.slug, "approved" if args.action == "approve"
+            else "rejected")))
+    elif args.action == "suggest":
+        # self-extension entry point: "do I already have a proven procedure?"
+        if not args.slug:
+            print('task required: fable skills suggest "<task>"')
+            return 2
+        hit = skills.suggest(db, args.slug)
+        if not hit:
+            print("no proven procedure in fable for that task")
+            return 1
+        print("# match: %s  (%.2f via %s)  src=%s  out=%s\n"
+              % (hit["slug"], hit["match"], hit["match_by"],
+                 hit["project"], hit.get("outcome") or "n/a"))
+        print(hit["brief"])
+    else:  # list — show the SOURCE signal so you can triage without transcripts
+        rows = skills.list_candidates(db, status=args.status)
+        for c in rows:
+            files = c.get("files") or c.get("core_files") or []
+            print("  [%-9s] %-38s %dx/%ds  src=%s  out=%s  files=%s"
+                  % (c["status"], c["slug"], c["recurrence"],
+                     c["session_count"], c["project"], c.get("outcome") or "n/a",
+                     ",".join(f.split("/")[-1] for f in files[:3])))
+        if not rows:
+            print("(no candidates — run: fable skills detect)")
+    return 0
+
+
+def _mcp_cli(tool, argmap):
+    """Bridge a CLI subcommand straight to its MCP handler — one implementation,
+    two front doors, so `fable diff` and `fable_file_diff` can never diverge.
+    argmap maps argparse attribute -> MCP arg key; None/absent args are dropped,
+    list args (nargs='+') are space-joined."""
+    def _run(args):
+        from fable.mcp import _call_tool
+        a = {}
+        for attr, key in argmap.items():
+            v = getattr(args, attr, None)
+            if v is None:
+                continue
+            a[key] = " ".join(v) if isinstance(v, list) else v
+        print(_call_tool(args.db, tool, a))
+        return 0
+    return _run
+
+
+def _cmd_protocol_gate(args):
+    from fable import paths
+    if args.action in ("on", "off"):
+        paths.save_config({"protocol_gate": args.action == "on"})
+    print(json.dumps({"protocol_gate": paths.load_config().get("protocol_gate", False)}))
+    return 0
+
+
 def build_parser():
     p = argparse.ArgumentParser(prog="fable",
                                 description="Transcript vault recall engine")
@@ -275,6 +379,15 @@ def build_parser():
                          "(default: fable hook)")
     sp.set_defaults(fn=lambda a: __import__(
         "fable.setup", fromlist=["cmd_install"]).cmd_install(a))
+
+    sp = sub.add_parser(
+        "uninstall",
+        help="remove fable cleanly: proxy off, status line, hooks, MCP "
+             "(settings.json back to original; data kept unless --purge)")
+    sp.add_argument("--purge", action="store_true",
+                    help="also delete the ~/.fable data home (index + vault)")
+    sp.set_defaults(fn=lambda a: __import__(
+        "fable.setup", fromlist=["cmd_uninstall"]).cmd_uninstall(a))
 
     sp = sub.add_parser("discover",
                         help="find and index all Claude Code projects")
@@ -366,6 +479,24 @@ def build_parser():
     sp.add_argument("--no-embed", action="store_true")
     sp.set_defaults(fn=cmd_watch)
 
+    sp = sub.add_parser("fat", help="full-fat transcript store: verify integrity"
+                        " · snapshot (compressed backup) · restore · sync ·"
+                        " reindex (repair drifted offset pointers)")
+    sp.add_argument("action",
+                    choices=["verify", "snapshot", "restore", "sync", "reindex"])
+    sp.add_argument("--session", help="session id (required for restore)")
+    sp.set_defaults(fn=cmd_fat)
+
+    sp = sub.add_parser("skills", help="skills from history: detect recurring-"
+                        "procedure candidates · list · brief/approve/reject <slug>")
+    sp.add_argument("action", nargs="?", default="list",
+                    choices=["detect", "list", "brief", "approve", "reject",
+                             "suggest"])
+    sp.add_argument("slug", nargs="?", help="candidate slug (brief / approve / "
+                    "reject) or a quoted task (suggest)")
+    sp.add_argument("--status", help="filter list by status")
+    sp.set_defaults(fn=cmd_skills)
+
     sp = sub.add_parser("graph", help="rebuild the memory graph "
                                       "(blast-radius / provenance edges)")
     sp.set_defaults(fn=lambda a: __import__(
@@ -451,6 +582,127 @@ def build_parser():
     sp.add_argument("--force", action="store_true",
                     help="bypass the index-before-evict gate")
     sp.set_defaults(fn=cmd_prune)
+
+    sp = sub.add_parser("proxy", help="rewriting proxy: on|off|status — toggle the"
+                        " lean-prompt + fable-tools layer for claude (reversible)")
+    sp.add_argument("action", nargs="?", default="status",
+                    choices=["on", "off", "status", "run"])
+    sp.add_argument("--port", type=int, default=None)
+    sp.add_argument("--auto", action="store_true",
+                    help="if the port is taken, auto-pick the next free one")
+    sp.add_argument("--shortcircuit", action="store_true",
+                    help="DISABLE Anthropic's per-action security monitor "
+                         "(personal use only — removes the guardrail)")
+    sp.set_defaults(fn=lambda a: __import__(
+        "fable.proxy", fromlist=["cmd_proxy"]).cmd_proxy(a))
+
+    sp = sub.add_parser("statusline", help="Claude Code status line: install|"
+                        "uninstall|render|preview (fable/proxy/dashboard state)")
+    sp.add_argument("action", nargs="?", default="preview",
+                    choices=["install", "uninstall", "render", "preview", "segment"])
+    sp.set_defaults(fn=lambda a: __import__(
+        "fable.statusline", fromlist=["cmd_statusline"]).cmd_statusline(a))
+
+    sp = sub.add_parser("mute", help="run cold: silence fable's memory "
+                        "(on|off|status) for an unbiased, no-context session or "
+                        "sub-agent run. injected memory, the protocol/compaction "
+                        "gates and the recall tools all stop; capture and the "
+                        "vault keep running, so the muted work is still recorded "
+                        "verbatim and searchable once you lift it. same switch "
+                        "as the agent's fable_mute tool, FABLE_MUTE=1 claude, "
+                        "and Settings > Run cold")
+    sp.add_argument("action", nargs="?", default="status",
+                    choices=["on", "off", "status"])
+    sp.add_argument("--session", help="mute ONE session id instead of every "
+                    "session; does not reach sub-agents, which share the "
+                    "parent's id (use plain `on` for those)")
+    sp.set_defaults(fn=lambda a: __import__(
+        "fable.mute", fromlist=["cmd_mute"]).cmd_mute(a))
+
+    sp = sub.add_parser("protocol-gate", help="enforce the Claude Memory Protocol: "
+                        "block a substantive turn with no [[wikilinks]] (on|off|status)")
+    sp.add_argument("action", nargs="?", default="status",
+                    choices=["on", "off", "status"])
+    sp.set_defaults(fn=_cmd_protocol_gate)
+
+    # ── agent-useful query commands: each BRIDGES to its MCP handler so the CLI
+    # and MCP surfaces stay identical (fable diff == fable_file_diff, etc.) ──────
+    sp = sub.add_parser("diff", help="unified diff of a file across reconstructed"
+                        " versions (defaults to the latest change)")
+    sp.add_argument("path")
+    sp.add_argument("--a", type=int, help="older version index")
+    sp.add_argument("--b", type=int, help="newer version index")
+    sp.set_defaults(fn=_mcp_cli("fable_file_diff",
+                                {"path": "path", "a": "a", "b": "b"}))
+
+    sp = sub.add_parser("history", help="a file's edit history (versions + why)")
+    sp.add_argument("path")
+    sp.set_defaults(fn=_mcp_cli("fable_file_history", {"path": "path"}))
+
+    sp = sub.add_parser("recall", help="remembered cross-session facts")
+    sp.add_argument("--project")
+    sp.set_defaults(fn=_mcp_cli("fable_recall", {"project": "project"}))
+
+    sp = sub.add_parser("decisions", help="verbatim 'chose X over Y' decisions"
+                        " matching a query")
+    sp.add_argument("query", nargs="+")
+    sp.add_argument("--project")
+    sp.add_argument("--limit", type=int)
+    sp.set_defaults(fn=_mcp_cli("fable_decisions",
+                    {"query": "query", "project": "project", "limit": "limit"}))
+
+    sp = sub.add_parser("failures", help="what was tried and didn't work, for a"
+                        " query (avoid repeating dead ends)")
+    sp.add_argument("query", nargs="+")
+    sp.add_argument("--project")
+    sp.add_argument("--limit", type=int)
+    sp.set_defaults(fn=_mcp_cli("fable_failures",
+                    {"query": "query", "project": "project", "limit": "limit"}))
+
+    sp = sub.add_parser("blast-radius", help="files/threads that co-change with a"
+                        " file (edit impact)")
+    sp.add_argument("file")
+    sp.add_argument("--limit", type=int)
+    sp.set_defaults(fn=_mcp_cli("fable_blast_radius",
+                                {"file": "file", "limit": "limit"}))
+
+    sp = sub.add_parser("provenance", help="why a file exists / what shaped it")
+    sp.add_argument("file")
+    sp.add_argument("--limit", type=int)
+    sp.set_defaults(fn=_mcp_cli("fable_provenance",
+                                {"file": "file", "limit": "limit"}))
+
+    sp = sub.add_parser("neighbors", help="memory-graph neighbors of a node")
+    sp.add_argument("node")
+    sp.add_argument("--hops", type=int)
+    sp.add_argument("--limit", type=int)
+    sp.set_defaults(fn=_mcp_cli("fable_neighbors",
+                    {"node": "node", "hops": "hops", "limit": "limit"}))
+
+    sp = sub.add_parser("similar", help="threads similar to a given thread")
+    sp.add_argument("prompt_id")
+    sp.add_argument("--limit", type=int)
+    sp.set_defaults(fn=_mcp_cli("fable_similar",
+                                {"prompt_id": "prompt_id", "limit": "limit"}))
+
+    sp = sub.add_parser("timeline", help="chronological thread timeline")
+    sp.add_argument("--since")
+    sp.add_argument("--until")
+    sp.add_argument("--project")
+    sp.add_argument("--limit", type=int)
+    sp.set_defaults(fn=_mcp_cli("fable_timeline", {"since": "since",
+                    "until": "until", "project": "project", "limit": "limit"}))
+
+    sp = sub.add_parser("overview", help="corpus overview (projects, counts)")
+    sp.add_argument("--project")
+    sp.set_defaults(fn=_mcp_cli("fable_overview", {"project": "project"}))
+
+    sp = sub.add_parser("tasks", help="open backlog mined from sessions")
+    sp.add_argument("--project")
+    sp.add_argument("--status")
+    sp.add_argument("--limit", type=int)
+    sp.set_defaults(fn=_mcp_cli("fable_tasks", {"project": "project",
+                    "status": "status", "limit": "limit"}))
 
     return p
 

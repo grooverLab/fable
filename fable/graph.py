@@ -287,10 +287,15 @@ def build_edges(db_path: str) -> dict:
 
 # ── queries (the agent-facing surface) ──────────────────────────────────────
 
-def _resolve_file(conn, query: str):
+def _resolve_file(conn, query: str, project: str = None):
     """Match a loose file query ('cards.py', 'fable/cards.py', an abs path) to a
-    canonical file node. Exact canonical → exact basename → unique suffix →
-    unique substring. Returns the canonical path or None."""
+    canonical file node — PROJECT-SCOPED so a bare basename can't resolve into a
+    DIFFERENT project's file (the cross-project pollution). Two rules that kill it:
+      • an ABSOLUTE path with no exact node = a new/unedited/moved file → None;
+        NEVER basename-match it across projects (this is what made editing
+        fable/skills.py surface code-graph/skills.py).
+      • a relative/basename query prefers the current `project`.
+    Returns the canonical path or None."""
     q = (query or "").strip()
     if not q:
         return None
@@ -300,17 +305,24 @@ def _resolve_file(conn, query: str):
         return None
     if q in files:
         return q
+    if q.startswith("/"):
+        return None
+    if project:                       # scope a bare basename to this project
+        pj = ("/%s/" % project).lower()
+        scoped = [f for f in files if pj in f.lower()]
+        if scoped:
+            files = scoped
     base = q.split("/")[-1]
     exact = [f for f in files if f.split("/")[-1] == base]
     if len(exact) == 1:
         return exact[0]
-    suf = [f for f in files if f.endswith(q)]
+    suf = [f for f in files if f.endswith("/" + q) or f == q]
     if len(suf) == 1:
         return suf[0]
     sub = [f for f in files if q in f]
     if len(sub) == 1:
         return sub[0]
-    # ambiguous basename: prefer the most-edited
+    # ambiguous basename (within scope): prefer the most-edited
     if exact:
         ranked = conn.execute(
             "SELECT dst, SUM(weight) w FROM edges WHERE rel='touched' "
@@ -322,14 +334,15 @@ def _resolve_file(conn, query: str):
     return None
 
 
-def blast_radius(db_path: str, file: str, limit: int = 8) -> dict:
+def blast_radius(db_path: str, file: str, limit: int = 8,
+                 project: str = None) -> dict:
     """What past work touched THIS file — the threads that edited it (most
     recent first) with their decisions, plus files that co-change with it.
     The pre-edit 'don't repeat the past' briefing."""
     conn = fdb.connect(db_path)
     try:
         ensure_schema(conn)
-        canon = _resolve_file(conn, file)
+        canon = _resolve_file(conn, file, project)
         if not canon:
             return {"file": file, "matched": None, "threads": [],
                     "co_changed": [],
@@ -371,10 +384,11 @@ def blast_radius(db_path: str, file: str, limit: int = 8) -> dict:
         conn.close()
 
 
-def provenance(db_path: str, file: str, limit: int = 12) -> dict:
+def provenance(db_path: str, file: str, limit: int = 12,
+               project: str = None) -> dict:
     """The decisions that shaped this file, newest→oldest — 'why is it like
     this'. Flattens the decisions of every thread that edited the file."""
-    br = blast_radius(db_path, file, limit=50)
+    br = blast_radius(db_path, file, limit=50, project=project)
     if not br.get("matched"):
         return {"file": file, "matched": None, "decisions": [],
                 "note": br.get("note")}
@@ -391,7 +405,7 @@ def provenance(db_path: str, file: str, limit: int = 12) -> dict:
             "note": None if out else "no decisions recorded against this file"}
 
 
-def _resolve_node(conn, query):
+def _resolve_node(conn, query, project=None):
     """Resolve a loose query to a (id, label, type) node. Tries: exact node id,
     file match, then entity/thread/project id, then a label substring."""
     q = (query or "").strip()
@@ -401,7 +415,7 @@ def _resolve_node(conn, query):
                        (q,)).fetchone()
     if row:
         return row
-    cf = _resolve_file(conn, q)
+    cf = _resolve_file(conn, q, project)
     if cf:
         row = conn.execute("SELECT id,label,type FROM gnodes WHERE id=?",
                            (f"file:{cf}",)).fetchone()
@@ -417,14 +431,14 @@ def _resolve_node(conn, query):
         "ORDER BY length(label) LIMIT 1", (f"%{q}%",)).fetchone()
 
 
-def neighbors(db_path, node, hops=1, limit=20):
+def neighbors(db_path, node, hops=1, limit=20, project=None):
     """Typed, ranked nodes connected to a node (file / entity / decision /
     thread / rule / project). 1 hop by default; hops=2 adds the next ring. The
     generic 'what relates to X' primitive."""
     conn = fdb.connect(db_path)
     try:
         ensure_schema(conn)
-        res = _resolve_node(conn, node)
+        res = _resolve_node(conn, node, project)
         if not res:
             return {"node": node, "matched": None, "neighbors": []}
         nid, label, ntype = res

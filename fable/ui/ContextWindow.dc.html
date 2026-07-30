@@ -1,0 +1,31 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<div style="display:contents">
+  <div style="position:sticky;top:18px">
+    <div class="kick" style="margin-bottom:10px;display:flex;justify-content:space-between;gap:8px"><span>Context window</span><span style="color:var(--fc-faint)">{{ totalLabel }}</span></div>
+    <div style="display:flex;flex-direction:column;gap:4px;border:1px solid var(--fc-border-soft);border-radius:10px;padding:10px;background:rgba(var(--fc-surf-rgb),.3)">
+      <sc-for list="{{ items }}" as="c" hint-placeholder-count="6">
+        <sc-if value="{{ c.wall }}" hint-placeholder-val="{{ false }}"><div style="display:flex;align-items:center;gap:7px;padding:3px 0"><div style="flex:1;height:2px;background:var(--fc-ember);box-shadow:0 0 6px var(--fc-ember)"></div><span class="mono" style="font-size:8px;letter-spacing:.08em;text-transform:uppercase;color:var(--fc-ember);white-space:nowrap">⌁ wall</span></div></sc-if>
+        <sc-if value="{{ c.label }}" hint-placeholder-val="{{ false }}"><div onClick="{{ c.go }}" title="jump to thread" style="{{ c.bandStyle }}"><span class="mono" style="font-size:9.5px;color:var(--fc-ink);white-space:nowrap;overflow:hidden;text-overflow:ellipsis">{{ c.label }}</span><span class="mono" style="font-size:8.5px;color:var(--fc-muted2)">{{ c.tok }}</span></div></sc-if>
+      </sc-for>
+    </div>
+    <div class="mono" style="font-size:8.5px;color:var(--fc-faint);margin-top:8px;line-height:1.5">band height = a thread's share of the window · ⌁ ember = a compaction wall</div>
+  </div>
+  <div style="position:fixed;right:8px;top:120px;bottom:42px;width:8px;display:flex;flex-direction:column;z-index:80;opacity:.55" style-hover="opacity:1" title="context minimap — threads &amp; compaction walls">
+    <sc-for list="{{ items }}" as="c" hint-placeholder-count="6">
+      <sc-if value="{{ c.wall }}" hint-placeholder-val="{{ false }}"><div title="compaction wall" style="flex:none;width:100%;height:3px;background:var(--fc-ember);box-shadow:0 0 5px var(--fc-ember);margin:1px 0"></div></sc-if>
+      <sc-if value="{{ c.label }}" hint-placeholder-val="{{ false }}"><div onClick="{{ c.go }}" title="{{ c.label }}" style="{{ c.miniStyle }}"></div></sc-if>
+    </sc-for>
+  </div>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props="{&quot;$preview&quot;:{&quot;width&quot;:230,&quot;height&quot;:480},&quot;items&quot;:{&quot;editor&quot;:null,&quot;tsType&quot;:&quot;Array&lt;{wall?:boolean,label?:string,tok?:string,bandStyle?:string,miniStyle?:string,go?:()=&gt;void}&gt;&quot;},&quot;totalLabel&quot;:{&quot;editor&quot;:&quot;text&quot;,&quot;default&quot;:&quot;14.3k tok · 5 threads&quot;,&quot;tsType&quot;:&quot;string&quot;}}"></script>
+</body>
+</html>

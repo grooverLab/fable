@@ -299,6 +299,41 @@ TOOLS = [
         },
     },
     {
+        "name": "fable_skills",
+        "description": (
+            "TURN REPEATED WORK INTO A REUSABLE SKILL — the recurring procedures "
+            "fable mines from your whole history, each a cluster of >=3 threads "
+            "across >=2 sessions that touched a consistent file-set (e.g. auditing "
+            "a tree-sitter extractor, scaffolding a SLED crate, a release dance), "
+            "packaged for the /skill-creator skill. USE WHEN the user asks to make "
+            "/ extract / save / capture a skill, says 'we keep doing X' or "
+            "'remember how we do this', or is about to reinvent a procedure they "
+            "have clearly run before — reach for it proactively rather than "
+            "re-deriving a workflow from scratch. Skills are GLOBAL — reusable by "
+            "ANY project, not just the current one. action='list' (default) returns "
+            "each candidate WITH THE SOURCE SIGNAL needed to judge it without "
+            "opening a transcript — its project(s), the representative thread's "
+            "real files, outcome, and recency — so you can tell a proven procedure "
+            "from one that merely recurred inside an unfinished experiment. "
+            "action='brief' <slug> returns the diff-grounded brief (When / "
+            "Procedure / Pitfalls / Verification + VERBATIM fable_thread evidence "
+            "pointers) to hand to /skill-creator, which authors the SKILL.md — "
+            "fable sources the ground truth, skill-creator authors. Read-only; "
+            "detect / approve / reject live on the `fable skills` CLI and the "
+            "dashboard."),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["list", "brief"],
+                           "description": "list candidates, or brief one by slug"},
+                "slug": {"type": "string",
+                         "description": "candidate slug (required for action=brief)"},
+                "status": {"type": "string", "description":
+                           "filter list (candidate/approved/drafted/rejected)"},
+            },
+        },
+    },
+    {
         "name": "fable_decisions",
         "description": (
             "WHY DID WE DECIDE X? — pull just the decision statements (the "
@@ -440,7 +475,9 @@ TOOLS = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "file": {"type": "string"},
+                "file": {"type": "string", "description":
+                         "file path to explain (loose match - a bare basename "
+                         "or a path suffix both work)"},
                 "limit": {"type": "integer", "default": 12},
             },
             "required": ["file"],
@@ -509,6 +546,44 @@ TOOLS = [
             "required": ["uuid", "summary"],
         },
     },
+    {
+        "name": "fable_mute",
+        "description": (
+            "\"RUN THIS WITHOUT MEMORY\" / \"GIVE ME AN UNBIASED SECOND "
+            "OPINION.\" Silences fable so this session, or a fleet of "
+            "sub-agents, works with NO prior context. WHEN: the user asks for a "
+            "cold, clean-room, no-context, unbiased or fresh-eyes run (\"don't "
+            "use fable\", \"forget what we decided\", \"audit this like you've "
+            "never seen it\"), OR you are about to spawn sub-agents whose "
+            "verdict must not be anchored to yours. Do NOT mute on your own "
+            "initiative for ordinary work - it silences the user's memory, so "
+            "it needs their instruction or a cold sub-agent run you can "
+            "justify. HOW: fable_mute(on=true), do the cold work or spawn the "
+            "agents, then ALWAYS fable_mute(on=false) - a mute left on quietly "
+            "costs the user every future recall. Call with no arguments to read "
+            "the state before deciding. RETURNS {muted, reason: env|global|"
+            "session, env, global, sessions[]}. WHERE it sits: while muted, "
+            "every other fable_* tool refuses (this one stays callable so you "
+            "can always lift it) and hook-injected memory stops; CAPTURE IS "
+            "UNAFFECTED, so fable_search and fable_thread find the muted work "
+            "the moment you lift it - nothing is lost. Sub-agents already "
+            "receive no injected memory and share one MCP server, so 'on' is "
+            "the only scope that reaches them; session_id narrows it to a "
+            "single session but does NOT cover sub-agents. Same switch as the "
+            "CLI `fable mute on|off [--session ID]`, `FABLE_MUTE=1 claude` at "
+            "launch, and the dashboard's Settings > Run cold toggle."),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "on": {"type": "boolean", "description":
+                       "true to mute, false to lift; omit to just report the "
+                       "current state without changing it"},
+                "session_id": {"type": "string", "description":
+                               "mute ONE session instead of everyone - does not "
+                               "reach sub-agents, which share the parent's id"},
+            },
+        },
+    },
 ]
 
 
@@ -523,6 +598,13 @@ def _current_project():
 
 
 def _call_tool(db_path, name, args):
+    if name == "fable_mute":
+        from fable import mute
+        if "on" in args:
+            st = mute.set_muted(args.get("session_id"), bool(args["on"]))
+        else:
+            st = mute.status(args.get("session_id"))
+        return json.dumps(st, indent=1)
     if name == "fable_search":
         from fable.recall import search
         hits = search(db_path, args["query"],
@@ -853,18 +935,21 @@ def _call_tool(db_path, name, args):
     if name == "fable_blast_radius":
         from fable.graph import blast_radius
         return json.dumps(blast_radius(db_path, args.get("file", ""),
-                                       limit=int(args.get("limit", 8))),
+                                       limit=int(args.get("limit", 8)),
+                                       project=_current_project()),
                           indent=1)
     if name == "fable_provenance":
         from fable.graph import provenance
         return json.dumps(provenance(db_path, args.get("file", ""),
-                                     limit=int(args.get("limit", 12))),
+                                     limit=int(args.get("limit", 12)),
+                                     project=_current_project()),
                           indent=1)
     if name == "fable_neighbors":
         from fable.graph import neighbors
         return json.dumps(neighbors(db_path, args.get("node", ""),
                                     hops=int(args.get("hops", 1)),
-                                    limit=int(args.get("limit", 20))), indent=1)
+                                    limit=int(args.get("limit", 20)),
+                                    project=_current_project()), indent=1)
     if name == "fable_path":
         from fable.graph import path
         return json.dumps(path(db_path, args.get("a", ""), args.get("b", "")),
@@ -873,6 +958,24 @@ def _call_tool(db_path, name, args):
         from fable import gate
         return json.dumps(gate.attest(db_path, args.get("uuid", ""),
                                       args.get("summary", "")), indent=1)
+    if name == "fable_skills":
+        from fable import skills
+        if (args.get("action") or "list").lower() == "brief":
+            slug = args.get("slug") or ""
+            return skills.skill_brief(db_path, slug) or ("no candidate: %s" % slug)
+        cands = skills.list_candidates(db_path, status=args.get("status"))
+        if not cands:
+            return "no skill candidates yet — run `fable skills detect`"
+        lines = []
+        for c in cands:
+            files = c.get("files") or c.get("core_files") or []
+            lines.append(
+                "- %s  [%dx/%ds]  src=%s  out=%s  files=%s\n    slug: %s"
+                % (c["title"], c["recurrence"], c["session_count"],
+                   c.get("project") or "?", c.get("outcome") or "n/a",
+                   ", ".join(f.split("/")[-1] for f in files[:4]), c["slug"]))
+        return ("%d skill candidate(s) — judge the source, then `brief <slug>` for "
+                "the /skill-creator input:\n%s" % (len(cands), "\n".join(lines)))
     raise KeyError(f"unknown tool: {name}")
 
 
@@ -891,6 +994,29 @@ def handle(db_path, msg):
                 "result": {"tools": TOOLS}}
     if method == "tools/call":
         params = msg.get("params", {})
+        # MUTE. Checked HERE and not in _call_tool because the CLI bridges to
+        # the same dispatcher: a user who exported FABLE_MUTE for a muted agent
+        # session must still be able to run `fable search` in their own shell.
+        #
+        # This is the ONLY place a sub-agent can be silenced. Measured on this
+        # machine: 3,010 hook injections across the main transcripts, 0 across
+        # 632 sub-agent transcripts - 25 of which edited files with recorded
+        # history and still got nothing. PreToolUse does not reach a sub-agent,
+        # so the hook's deny path cannot cover it; the shared MCP server can.
+        #
+        # It reads the MARKER, not just the env, so a dashboard toggle or a
+        # fable_mute call takes effect on the very next tool call with no
+        # restart. No session_id exists here (one stdio server serves the whole
+        # session, sub-agents included), so this honours the env var and the
+        # global marker; a per-session marker is enforced at the hook.
+        #
+        # fable_mute is exempt, or muting would strand the orchestrator with no
+        # way to lift it.
+        from fable import mute
+        if params.get("name") != "fable_mute" and mute.is_muted():
+            return {"jsonrpc": "2.0", "id": msg_id, "result": {
+                "content": [{"type": "text", "text": mute.DENY}],
+                "isError": True}}
         try:
             text = _call_tool(db_path, params.get("name"),
                               params.get("arguments") or {})

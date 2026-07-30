@@ -8,6 +8,7 @@ indexer and pruner can recognize recalled memory later (inception guard).
 """
 import json
 import os
+import re
 import sqlite3
 from typing import List, Optional
 
@@ -26,6 +27,38 @@ BUDGET_SLACK = 1.5  # hard output cap = budget chars * slack
 _SCORE_HALF = 150.0
 _LOW_CONF_PCT = 40
 _PROJECT_BOOST = 15   # soft current-project bonus (score_pct points) for ranking
+
+# tag-boost: the carder's curated thread tags (topic:/decision:/technology:…) are
+# high-signal, so a thread whose tag VALUES overlap the query is nudged up WITHIN
+# its tier. Capped well below a tier jump, so it only reorders inside a tier and
+# never lets a global hit jump the current project. Composes ADDITIVELY with score
+# (unlike the `tag` FILTER, which hard-excludes). Lexical for now; semantic
+# nearest-tag is a later upgrade.
+_TAG_BOOST_PER = 3.0
+_TAG_BOOST_CAP = 8.0
+_STOP = frozenset(
+    "the a an and or to of in for on with how do does is are was were be this "
+    "that it its as at by from into out up off we you i my our your their can "
+    "should would could will not no yes if then so".split())
+
+
+def _query_terms(query):
+    """Significant lowercased word-tokens of the query (drops stopwords/short)."""
+    return {w for w in re.findall(r"[a-z0-9]+", (query or "").lower())
+            if len(w) >= 3 and w not in _STOP}
+
+
+def _tag_boost(tags, qterms):
+    """Score bonus for a thread whose tag VALUES share words with the query:
+    +_TAG_BOOST_PER per overlapping tag, capped at _TAG_BOOST_CAP."""
+    if not qterms or not tags:
+        return 0.0
+    hits = 0
+    for t in tags:                              # t = "family:value"
+        val = t.split(":", 1)[-1].lower()
+        if set(re.findall(r"[a-z0-9]+", val)) & qterms:
+            hits += 1
+    return min(hits * _TAG_BOOST_PER, _TAG_BOOST_CAP)
 
 
 class StaleIndexError(RuntimeError):
@@ -220,11 +253,41 @@ def render_thread(db_path: str, prompt_id: str, budget: int = 8000,
     return body
 
 
+# Terms so common they carry no signal AND cost the most: "the" matches 131,173
+# of 319,763 FTS rows (41%), "a" 67,863. Every match must be bm25-scored, and the
+# per-result snippet then re-scans that posting list, so a single stopword made
+# search take 8-10s while "mute" (280 matches) took 0.3s. Reuses the extraction
+# stopword list so one vocabulary governs both sides.
+def _fts_stopwords():
+    from fable.terms import STOPWORDS
+    return STOPWORDS
+
+
 def _fts_query(query: str) -> Optional[str]:
     words = [w for w in query.replace('"', " ").split() if w.strip()]
     if not words:
         return None
-    return " OR ".join(f'"{w}"' for w in words)
+    sw = _fts_stopwords()
+    kept = [w for w in words if w.lower() not in sw]
+    # If EVERY word is a stopword there is no signal to search on: "the" would
+    # match 41% of the corpus and rank it by noise. Return None so the caller
+    # answers instantly and empty instead of spending seconds producing junk.
+    # This matters most for the command palette, which fires a query per
+    # keystroke and therefore starts with exactly these tokens.
+    if not kept:
+        return None
+    return " OR ".join(f'"{w}"' for w in kept)
+
+
+# Above this many matching rows, the per-result snippet's full-corpus re-match
+# (prompt_id is UNINDEXED in fts) dominates the request: measured 0.225s PER
+# RESULT for "the", i.e. 5.6s across a page of 25. Past the threshold the
+# snippet drops its ORDER BY, which stops SQLite bm25-scoring and sorting the
+# entire posting list to pick one passage. The trade is explicit: normal queries
+# keep the exact best-ranked, card-preferred passage; pathological ones get a
+# matching passage that may not be the best-ranked one, in 0.003s instead of
+# 0.225s. Latency stays bounded either way.
+_SNIPPET_SCAN_CAP = 20_000
 
 
 SORT_KEYS = {
@@ -314,6 +377,15 @@ def scout_search(db_path: str, query: str, limit: int = 8) -> List[dict]:
 # (fire/conversion log) replaces these with values learned from real usage.
 _COS_FLOOR = 0.50
 _COS_CEIL = 0.66
+# How much a SECOND, independent retriever agreeing lifts a hit's score. Two
+# retrievers converging on the same thread is the strongest evidence retrieval
+# offers, and it used to be thrown away (the cosine was dropped for any thread
+# bm25 had already found). Bounded and multiplicative, so agreement re-ranks
+# within the candidate set without letting one signal dominate. Like the
+# constants above this is hand-set — the honest fix is to learn it from the
+# scout_fires (query, candidate, used) log, which is being written today and
+# read by nothing.
+_AGREE_BONUS = 0.35
 
 
 def scout_vector_search(db_path: str, query: str, project: str = None,
@@ -382,7 +454,16 @@ def search(db_path: str, query: str, operative: Optional[str] = None,
         if fts_query is not None:
             # a hit on a CARD (title/decisions/summary) is worth far more
             # than an incidental hit in raw tool output
-            sql = ("SELECT prompt_id, COUNT(*) AS matches, SUM(s) AS score "
+            # MAX, not SUM: score a thread by its BEST-matching record, not the
+            # total across all of them. SUM let a long, verbose thread pile up
+            # many weak incidental hits and outrank a short thread containing
+            # the exact answer — and it defeated the 25x card weighting right
+            # below, since ~50 tool-output hits (1x) sum past a single card hit
+            # (25x). Measured on 25 random cards queried by their own title:
+            # SUM recall@1 10/25, recall@5 17/25 → MAX 25/25 and 25/25.
+            # `matches` still reports the true COUNT, so nothing downstream that
+            # shows "N matches" changes.
+            sql = ("SELECT prompt_id, COUNT(*) AS matches, MAX(s) AS score "
                    "FROM (SELECT prompt_id, -rank * (CASE WHEN kind='card' "
                    "THEN 25 ELSE 1 END) AS s FROM fts "
                    "WHERE fts MATCH ?) WHERE prompt_id IS NOT NULL ")
@@ -437,71 +518,84 @@ def search(db_path: str, query: str, operative: Optional[str] = None,
         if semantic and fts_query is not None and not (tag or operative or target):
             try:
                 from fable.embeddings import semantic_hits
+                sem = dict(semantic_hits(db_path, query))
                 have = {h[0] for h in hits}
                 top = max((h[2] or 0 for h in hits), default=10) or 10
-                hits = list(hits) + [
-                    (pid, None, cos * top) for pid, cos in
-                    semantic_hits(db_path, query) if pid not in have]
+                # AGREEMENT REWARD: a thread BOTH retrievers found is the
+                # strongest evidence in retrieval. This used to be discarded —
+                # `if pid not in have` dropped the cosine for exactly those
+                # threads, so double-confirmed hits kept only their bm25 score
+                # and ranked no higher than a single-signal hit. Now the cosine
+                # lifts the score instead (bounded, so it re-ranks rather than
+                # dominates); disjoint semantic hits still merge in as before.
+                hits = [(pid, matches,
+                         (score or 0) * (1.0 + _AGREE_BONUS * min(1.0, max(
+                             0.0, sem[pid]))) if pid in sem else score)
+                        for pid, matches, score in hits]
+                hits = list(hits) + [(pid, None, cos * top)
+                                     for pid, cos in sem.items()
+                                     if pid not in have]
             except Exception:
                 pass
 
+        # Metadata for ALL candidates in 3 BATCHED lookups (indexed IN-scans,
+        # ~1ms each over 200) instead of 3xN single-row round-trips. These feed
+        # the filters, the confidence score, and the project-tier/tag-boost sort
+        # below, so they must cover every candidate. The genuinely EXPENSIVE
+        # per-hit work (card fields + the FTS snippet, whose prompt_id=? AND
+        # fts MATCH re-scans the whole corpus per call because prompt_id is
+        # UNINDEXED) is deferred until AFTER pagination, so it runs on ~limit
+        # rows, not all ~200 candidates. That is the search() latency fix.
+        cand_pids = [h[0] for h in hits]
+        meta_by, sess_by, tags_by = {}, {}, {}
+        if cand_pids:
+            ph = ",".join("?" * len(cand_pids))
+            meta_by = {r[0]: r[1:] for r in conn.execute(
+                "SELECT prompt_id, turn_count, est_tokens, first_ts, last_ts,"
+                " session_id, sidechain_turns, models FROM threads "
+                "WHERE prompt_id IN (%s)" % ph, cand_pids)}
+            sess_ids = list({m[4] for m in meta_by.values() if m[4]})
+            if sess_ids:
+                sess_by = {r[0]: (r[1], r[2]) for r in conn.execute(
+                    "SELECT session_id, project, title FROM sessions "
+                    "WHERE session_id IN (%s)" % ",".join("?" * len(sess_ids)),
+                    sess_ids)}
+            for pid, fam, val in conn.execute(
+                    "SELECT prompt_id, family, value FROM thread_tags "
+                    "WHERE prompt_id IN (%s) ORDER BY prompt_id, family" % ph,
+                    cand_pids):
+                tags_by.setdefault(pid, []).append(f"{fam}:{val}")
+
         results = []
         for prompt_id, matches, score in hits:
-            meta = conn.execute(
-                "SELECT turn_count, est_tokens, first_ts, last_ts,"
-                " session_id, sidechain_turns, models "
-                "FROM threads WHERE prompt_id = ?",
-                (prompt_id,)).fetchone()
+            meta = meta_by.get(prompt_id)
             if meta is None:
-                continue  # ghost: an fts entry whose thread was pruned away —
+                continue  # ghost: an fts entry whose thread was pruned away,
                 #            never surface an all-null record to the consumer
-            card = conn.execute(
-                "SELECT title, type, outcome, decisions FROM cards "
-                "WHERE prompt_id = ?",
-                (prompt_id,)).fetchone() or (None, None, None, None)
-            sess = conn.execute(
-                "SELECT project, title FROM sessions WHERE session_id = ?",
-                (meta[4],)).fetchone() or (None, None)
-            tags = [f"{f}:{v}" for f, v in conn.execute(
-                "SELECT family, value FROM thread_tags WHERE prompt_id = ?"
-                " ORDER BY family", (prompt_id,))]
-            try:
-                decisions = json.loads(card[3]) if card[3] else []
-            except Exception:
-                decisions = []
+            sess = sess_by.get(meta[4], (None, None))
+            tags = tags_by.get(prompt_id, [])
             turn_count = meta[0] or 0
             sidechain_turns = meta[5] or 0
             agent = ("subagent" if turn_count and
                      sidechain_turns * 2 > turn_count else "main")
-            # matched passage: the best-ranked FTS row for this thread (a card
-            # match preferred), so a consumer sees WHY it matched without
-            # opening the whole thread. «…» mark the matched terms. None for
-            # browse mode or semantic-only hits (no lexical match to show).
-            snippet = None
-            if fts_query is not None:
-                try:
-                    srow = conn.execute(
-                        "SELECT snippet(fts, 0, '«', '»', '…', 16) FROM fts "
-                        "WHERE prompt_id = ? AND fts MATCH ? "
-                        "ORDER BY (kind='card') DESC, rank LIMIT 1",
-                        (prompt_id, fts_query)).fetchone()
-                    if srow and srow[0]:
-                        snippet = " ".join(srow[0].split())[:240]
-                except sqlite3.OperationalError:
-                    pass
+            # card fields (title/type/outcome/decisions) and the matched-passage
+            # snippet are filled ONLY for the final page (after pagination, see
+            # below). The None/[] placeholders here never reach the consumer for
+            # a paged-out row, and no filter or sort keys off them (those use
+            # meta/sess/tags/score), so deferring cannot change which rows page.
             results.append({
                 "prompt_id": prompt_id, "matches": matches,
                 "score": round(score or 0.0, 3),
-                "snippet": snippet,
+                "snippet": None,
                 "turn_count": meta[0], "est_tokens": meta[1],
                 "first_ts": meta[2], "last_ts": meta[3],
                 "session_id": meta[4], "project": sess[0],
                 "session_title": sess[1],
                 "sidechain_turns": sidechain_turns, "agent": agent,
                 "models": meta[6],
-                "title": card[0], "type": card[1], "outcome": card[2],
+                "title": None, "type": None, "outcome": None,
                 "tags": tags,
-                "decisions": decisions,
+                "decisions": [],
             })
 
         if kind in ("main", "subagent"):
@@ -533,16 +627,67 @@ def search(db_path: str, query: str, operative: Optional[str] = None,
                 h["low_confidence"] = h["score_pct"] < _LOW_CONF_PCT
         results.sort(key=SORT_KEYS.get(sort, SORT_KEYS["relevance"]),
                      reverse=(sort == "recent"))
-        if boost_project and fts_query is not None:
-            # SOFT boost — current-project gets a fixed bonus so it outranks a
-            # COMPARABLE global hit, but a much stronger global match can still
-            # surface (a hard partition buried strong cross-project answers under
-            # weak local ones).
-            bp = boost_project.lower()
-            results.sort(key=lambda h: -((h.get("score_pct") or 0)
-                         + (_PROJECT_BOOST if bp in (h.get("project") or "").lower()
-                            else 0)))
+        if fts_query is not None and sort == "relevance":
+            # HARD project tier + tag-boost WITHIN each tier. The current project
+            # ALWAYS ranks above global (you almost always want your own memory
+            # first); query↔tag overlap then orders inside each tier. This is a
+            # tier, NOT a filter — global hits still appear, just below project —
+            # and the SCOUT auto-recall uses its own global path (scout_search/
+            # scout_semantic), so cross-project recall is never silenced. The
+            # trade-off vs the old soft boost: a brilliant global hit sits below
+            # weak local ones (still present, just lower). Explicit sorts
+            # (recent/tokens/turns) are left untouched above.
+            qterms = _query_terms(query)
+            bp = (boost_project or "").lower()
+            results.sort(reverse=True, key=lambda h: (
+                1 if (bp and bp in (h.get("project") or "").lower()) else 0,
+                (h.get("score_pct") or 0) + _tag_boost(h.get("tags"), qterms)))
         page = results[offset:offset + limit]
+        # EXPENSIVE enrichment on the final page ONLY: card fields in one
+        # batched lookup, and the matched-passage snippet via the SAME query as
+        # before (byte-identical text - a card row is still preferred). Running
+        # it on ~limit rows rather than all candidates is the core win: the
+        # snippet's full-corpus re-match (prompt_id is UNINDEXED in fts) now
+        # costs O(limit) calls, not O(200). None for browse mode / semantic-only
+        # hits (no lexical match to show), exactly as before.
+        # One cheap COUNT (0.01s even at 131k matches) decides whether the
+        # exact-but-expensive snippet ordering is affordable for this query.
+        snippet_order = "ORDER BY (kind='card') DESC, rank"
+        if fts_query is not None:
+            try:
+                n_match = conn.execute(
+                    "SELECT COUNT(*) FROM fts WHERE fts MATCH ?",
+                    (fts_query,)).fetchone()[0]
+                if n_match > _SNIPPET_SCAN_CAP:
+                    snippet_order = ""
+            except sqlite3.OperationalError:
+                pass
+        if page:
+            page_pids = [h["prompt_id"] for h in page]
+            card_by = {r[0]: (r[1], r[2], r[3], r[4]) for r in conn.execute(
+                "SELECT prompt_id, title, type, outcome, decisions FROM cards "
+                "WHERE prompt_id IN (%s)" % ",".join("?" * len(page_pids)),
+                page_pids)}
+            for h in page:
+                card = card_by.get(h["prompt_id"])
+                if card:
+                    h["title"], h["type"], h["outcome"] = (
+                        card[0], card[1], card[2])
+                    try:
+                        h["decisions"] = json.loads(card[3]) if card[3] else []
+                    except Exception:
+                        h["decisions"] = []
+                if fts_query is not None:
+                    try:
+                        srow = conn.execute(
+                            "SELECT snippet(fts, 0, '«', '»', '…', 16) FROM fts "
+                            "WHERE prompt_id = ? AND fts MATCH ? "
+                            + snippet_order + " LIMIT 1",
+                            (h["prompt_id"], fts_query)).fetchone()
+                        if srow and srow[0]:
+                            h["snippet"] = " ".join(srow[0].split())[:240]
+                    except sqlite3.OperationalError:
+                        pass
         fdb.log_op(db_path, "search", q=query or "", hits=len(page))
         return page
     finally:

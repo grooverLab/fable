@@ -56,8 +56,20 @@ def embed_texts(texts, be=None):
                 data=json.dumps({"model": model,
                                  "prompt": text[:2000]}).encode(),
                 headers={"Content-Type": "application/json"})
-            with urllib.request.urlopen(req, timeout=60) as resp:
-                out.append(json.loads(resp.read())["embedding"])
+            try:
+                with urllib.request.urlopen(req, timeout=60) as resp:
+                    out.append(json.loads(resp.read())["embedding"])
+            except urllib.error.HTTPError as e:
+                # The USEFUL detail is in the response BODY, not the status
+                # line: ollama returns 500 with e.g. "llama-server process has
+                # terminated ... MTLCompilerService". Bare "HTTP Error 500"
+                # cannot be diagnosed or hinted on, so surface the body.
+                try:
+                    detail = e.read().decode("utf-8", "replace")[:300]
+                except Exception:
+                    detail = ""
+                raise EmbeddingError(
+                    "ollama %s: %s" % (e.code, detail or e.reason)) from None
         return out
     # openai
     req = urllib.request.Request(
@@ -213,18 +225,213 @@ def _neighbors(rows, qvec, limit, exclude=None):
     return [(pid, round(c, 4)) for c, pid in scored[:limit] if c > 0.3]
 
 
-def semantic_hits(db_path: str, query: str, limit: int = 10):
-    """Top card matches by cosine; [] if no backend or no embeddings."""
+# Live health of the vector arm. It used to fail COMPLETELY SILENTLY: the except
+# below caught urllib.error.URLError, HTTPError is a subclass, so an Ollama 500
+# returned [] and search quietly degraded to lexical-only with no log line, no
+# UI signal and no error. Found in the wild with the model process dead
+# ("llama-server has terminated ... MTLCompilerService") - 0 semantic hits on
+# every query for hours, while still paying 0.28-0.93s per search to ask.
+_HEALTH = {"ok": None, "error": None, "at": None, "fails": 0, "backend": None}
+
+
+def health(db_path: str = None) -> dict:
+    """What the vector arm is actually doing, for the dashboard and the API.
+
+    The reason is published as `last_error`, NOT `error`: fable-api.js treats
+    ANY response carrying a truthy `error` as a failed fetch (`if (d && !d.error)`),
+    so a health payload that honestly reported a problem was discarded by the
+    client and logged as a broken endpoint. Reporting a failure must not look
+    like one."""
+    out = dict(_HEALTH)
+    out["last_error"] = out.pop("error", None)
+    out["backend"] = out["backend"] or backend()
+    if db_path:
+        try:
+            conn = fdb.connect(db_path)
+            try:
+                out["vectors"] = conn.execute(
+                    "SELECT COUNT(*) FROM embeddings").fetchone()[0]
+            finally:
+                conn.close()
+        except Exception:
+            out["vectors"] = None
+    return out
+
+
+def _mark(ok, error=None, be=None):
+    import datetime
+    _HEALTH["ok"] = ok
+    _HEALTH["error"] = None if ok else str(error)[:300]
+    _HEALTH["at"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    _HEALTH["fails"] = 0 if ok else _HEALTH["fails"] + 1
+    if be:
+        _HEALTH["backend"] = be
+    return ok
+
+
+def _log_embed_failure(db_path, err):
+    """Say it out loud, once per transition and then every 10th failure, so a
+    dead backend is visible in the log feed without flooding it."""
+    try:
+        if _HEALTH["fails"] == 1 or _HEALTH["fails"] % 10 == 0:
+            from fable import logs
+            logs.log_event(db_path, "embeddings", "error",
+                           "semantic search unavailable",
+                           "%s (failure #%d) - results are LEXICAL ONLY"
+                           % (str(err)[:200], _HEALTH["fails"]))
+    except Exception:
+        pass
+
+
+def probe(timeout: float = 20.0) -> bool:
+    """Can the backend ACTUALLY embed? backend() only asks whether /api/tags
+    answers, and that is what let this failure hide: the daemon was up, listed
+    the model, and returned 500 on every embed for hours. A liveness check that
+    does not exercise the real path is not a liveness check."""
     be = backend()
     if not be:
+        return _mark(False, "no embedding backend")
+    try:
+        embed_texts(["probe"], be)
+        return _mark(True, be=be)
+    except Exception as e:
+        return _mark(False, e, be=be)
+
+
+def _ollama_daemon_pids():
+    """PIDs of `ollama serve`, so a wedged daemon can be recycled."""
+    import subprocess
+    try:
+        out = subprocess.run(["pgrep", "-f", "ollama serve"],
+                             capture_output=True, text=True, timeout=5).stdout
+        return [int(x) for x in out.split() if x.strip().isdigit()]
+    except Exception:
+        return []
+
+
+def restart_daemon() -> dict:
+    """Recycle the Ollama DAEMON, not just the model.
+
+    Needed because a model unload cannot repair a daemon-level failure: the
+    observed crash was 'llama-server has terminated ... MTLCompilerService',
+    where every reload crashes the same way. Escalation is deliberate and
+    ordered - unload first (cheap, harmless), daemon restart only if the unload
+    did not fix it, because the daemon may be shared with other tools.
+    SIGTERM only; never SIGKILL, so ollama can shut down cleanly."""
+    import os as _os
+    import shutil
+    import signal
+    import subprocess
+    import time as _t
+    if backend() and probe():
+        return {"ok": True, "action": "none", "reason": "already healthy"}
+    pids = _ollama_daemon_pids()
+    for pid in pids:
+        try:
+            _os.kill(pid, signal.SIGTERM)
+        except Exception:
+            pass
+    if pids:
+        for _ in range(20):                       # let it exit before respawning
+            _t.sleep(0.25)
+            if not _ollama_daemon_pids():
+                break
+    if not shutil.which("ollama"):
+        return {"ok": False, "action": "kill", "killed": pids,
+                "reason": "ollama binary not on PATH - cannot restart it"}
+    try:
+        subprocess.Popen(["ollama", "serve"], stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, start_new_session=True)
+    except Exception as e:
+        return {"ok": False, "action": "respawn-failed", "killed": pids,
+                "reason": str(e)[:200]}
+    for _ in range(40):                           # up to ~20s for it to serve
+        _t.sleep(0.5)
+        if probe(timeout=10):
+            return {"ok": True, "action": "daemon-restart", "killed": pids,
+                    "health": health()}
+    return {"ok": False, "action": "daemon-restart", "killed": pids,
+            "reason": _HEALTH.get("error") or "did not recover",
+            "hint": _restart_hint(_HEALTH.get("error") or ""),
+            "health": health()}
+
+
+def restart_backend() -> dict:
+    """Unload the embedding model so the next request reloads it. This is the
+    documented Ollama way to recycle a wedged model process (keep_alive: 0);
+    there is no shelling out, so it works wherever the daemon is reachable.
+    Returns the health after a probe, so the caller knows if it actually
+    recovered rather than just that the request was sent."""
+    be = backend()
+    if be != "ollama":
+        return {"ok": False, "reason": "restart only applies to the local "
+                                       "ollama backend (current: %s)" % (be or "none")}
+    base = os.environ.get("OLLAMA_URL") or OLLAMA_URL
+    model = os.environ.get("OLLAMA_EMBED_MODEL") or OLLAMA_MODEL
+    try:
+        req = urllib.request.Request(
+            base + "/api/generate",
+            data=json.dumps({"model": model, "keep_alive": 0}).encode(),
+            headers={"Content-Type": "application/json"})
+        urllib.request.urlopen(req, timeout=30).read()
+    except Exception as e:                 # unload is best-effort; probe decides
+        pass
+    try:
+        embed_texts(["probe"], "ollama")
+        _mark(True, be="ollama")
+        return {"ok": True, "health": health()}
+    except Exception as e:
+        _mark(False, e, be="ollama")
+        # A model unload did not fix it, so the fault is below the model.
+        # Escalate to recycling the daemon rather than telling the user to go
+        # do it by hand - that was the gap they hit.
+        out = restart_daemon()
+        if out.get("ok"):
+            return {"ok": True, "escalated": True, "action": out.get("action"),
+                    "health": health()}
+        return {"ok": False, "escalated": True, "reason": str(e)[:300],
+                "hint": out.get("hint") or _restart_hint(e),
+                "action": out.get("action"), "health": health()}
+
+
+def _restart_hint(err) -> str:
+    """Unloading the MODEL cannot fix a dead DAEMON. Observed in the wild:
+    'llama-server process has terminated ... MTLCompilerService' - the GPU
+    compiler service died, so every reload crashes too. Say what will actually
+    work instead of implying the button should have been enough. fable will not
+    kill a system process on the user's behalf."""
+    t = str(err).lower()
+    if "mtlcompiler" in t or "llama-server" in t or "terminated" in t:
+        return ("the ollama model process crashed at the GPU layer, which a "
+                "model reload cannot repair - quit and reopen the Ollama app "
+                "(or `pkill ollama` and relaunch), then retry")
+    if "500" in t:
+        return ("ollama is reachable but erroring - check `ollama serve` logs; "
+                "if it names a metal/gpu failure, restart the Ollama app")
+    if "refused" in t or "urlopen" in t:
+        return "ollama is not running - start it, then retry"
+    return "check that the embedding backend is running and the model is pulled"
+
+
+def semantic_hits(db_path: str, query: str, limit: int = 10):
+    """Top card matches by cosine; [] if no backend or no embeddings.
+
+    A failure here is RECORDED, not swallowed - see _HEALTH."""
+    be = backend()
+    if not be:
+        _mark(False, "no embedding backend")
         return []
     rows = _vectors(db_path)
     if not rows:
+        _mark(False, "no embeddings stored")
         return []
     try:
         qvec = embed_texts([query], be)[0]
-    except (EmbeddingError, urllib.error.URLError, OSError):
+    except (EmbeddingError, urllib.error.URLError, OSError) as e:
+        _mark(False, e, be=be)
+        _log_embed_failure(db_path, e)
         return []
+    _mark(True, be=be)
     return _neighbors(rows, qvec, limit)
 
 

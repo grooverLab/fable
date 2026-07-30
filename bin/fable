@@ -1,4 +1,7 @@
 #!/bin/sh
 # Run the fable CLI from anywhere.
 DIR="$(cd "$(dirname "$0")/.." && pwd)"
-exec python3 -c "import sys; sys.path.insert(0, '$DIR'); from fable.cli import main; sys.exit(main())" "$@"
+# Portable: use the local uv venv if present, else fall back to system python3.
+# Works from a dev clone (.venv), a raw fork (python3), or any machine.
+PY="$DIR/.venv/bin/python"; [ -x "$PY" ] || PY=python3
+exec "$PY" -c "import sys; sys.path.insert(0, '$DIR'); from fable.cli import main; sys.exit(main())" "$@"

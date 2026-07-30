@@ -322,5 +322,12 @@ def log_op(target, kind, **detail):
         if own:
             conn.commit()
             conn.close()
+            try:                                  # mirror every op to the live feed
+                from fable import logs
+                logs.log_event(target, "op", "info", kind,
+                               " ".join("%s=%s" % (k, v)
+                                        for k, v in detail.items())[:300])
+            except Exception:
+                pass
     except Exception:
         pass

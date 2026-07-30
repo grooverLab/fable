@@ -25,6 +25,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from fable.jsonl import iter_records
+from fable.recall import CHARS_PER_TOKEN
 
 _CTX_KEYS = ("userType", "cwd", "sessionId", "version",
              "gitBranch", "slug", "entrypoint")
@@ -147,7 +148,8 @@ def timeline(live_path, db_path=None):
             # keep walls/summaries whole so the compaction digest is readable;
             # cap ordinary turns to keep the timeline payload light
             "full": text if (is_wall or is_summary) else text[:8000],
-            "tokens": len(json.dumps(obj, ensure_ascii=False)) // 4,
+            "tokens": (len(json.dumps(obj, ensure_ascii=False))
+                       // CHARS_PER_TOKEN),
             "has_tool_use": has_use,
             "has_tool_result": has_result,
             "tool_ids": _tool_ids(obj),
@@ -192,9 +194,10 @@ def plan(live_path, focus_uuids):
     focus = complete_tool_pairs(set(u for u in focus_uuids if u in present), msgs)
     ordered = [m["uuid"] for m in msgs if m.get("uuid") in focus]
     auto = [u for u in ordered if u not in set(focus_uuids)]
-    post_tokens = sum(len(json.dumps(m, ensure_ascii=False)) // 4
+    post_tokens = sum(len(json.dumps(m, ensure_ascii=False)) // CHARS_PER_TOKEN
                       for m in msgs if m.get("uuid") in focus)
-    pre_tokens = sum(len(json.dumps(m, ensure_ascii=False)) // 4 for m in msgs)
+    pre_tokens = sum(len(json.dumps(m, ensure_ascii=False)) // CHARS_PER_TOKEN
+                     for m in msgs)
     return {"focus_count": len(ordered), "auto_included": auto,
             "post_tokens": post_tokens, "pre_tokens": pre_tokens,
             "masked_tokens": max(0, pre_tokens - post_tokens)}
@@ -208,9 +211,6 @@ def apply(live_path, focus_uuids, summary_text="", db_path=None,
     live = Path(live_path)
     if not live.exists():
         raise FileNotFoundError(live)
-    if backup_dir is None:
-        raise ValueError("backup_dir is required — the pre-curation state must "
-                         "be sealed into the vault first")
 
     msgs = _read(live)
     present = {m.get("uuid") for m in msgs if m.get("uuid")}
@@ -222,9 +222,23 @@ def apply(live_path, focus_uuids, summary_text="", db_path=None,
 
     last_uuid = next((m["uuid"] for m in reversed(msgs) if m.get("uuid")), None)
 
-    # 1. seal current state — a new SACRED version, never an overwrite
-    from fable.prune import backup as vault_backup
-    version, sealed = vault_backup(live, Path(backup_dir))
+    # 1. durability/reversibility — append the full pre-curation state to the
+    #    session's immutable, append-only fat (the same store the Stop hook +
+    #    prune use), NOT a per-curation vault slice. curate only APPENDS below,
+    #    so this preserves everything before Claude Code may compact on the
+    #    boundary we add. No db_path → skip (the Stop hook / auto-sweep catch it);
+    #    backup_dir is still accepted for back-compat but no longer written.
+    version, sealed = 0, None
+    if db_path:
+        from fable.extract import fts_extract_fn
+        from fable.indexer import index_vault
+        from fable import fat as _fat
+        sid_pre = next((m.get("sessionId") for m in reversed(msgs)
+                        if m.get("sessionId")), None) or live.stem
+        index_vault(db_path, [], live_file=str(live), extract_fn=fts_extract_fn,
+                    rebuild=False)
+        synced = _fat.sync_session(db_path, sid_pre, project=project)
+        version, sealed = synced.get("appended", 0), synced.get("path")
 
     # 2. schema fidelity by example
     boundary_tmpl = next(
@@ -238,8 +252,9 @@ def apply(live_path, focus_uuids, summary_text="", db_path=None,
     wall_uuid = str(_uuid.uuid4())
     anchor_uuid = str(_uuid.uuid4())
     ts = _now_iso()
-    pre_tokens = sum(len(json.dumps(m, ensure_ascii=False)) // 4 for m in msgs)
-    post_tokens = sum(len(json.dumps(m, ensure_ascii=False)) // 4
+    pre_tokens = sum(len(json.dumps(m, ensure_ascii=False)) // CHARS_PER_TOKEN
+                     for m in msgs)
+    post_tokens = sum(len(json.dumps(m, ensure_ascii=False)) // CHARS_PER_TOKEN
                       for m in msgs if m.get("uuid") in focus)
 
     if boundary_tmpl:
@@ -285,18 +300,18 @@ def apply(live_path, focus_uuids, summary_text="", db_path=None,
         f.write(json.dumps(wall, ensure_ascii=False) + "\n")
         f.write(json.dumps(summary, ensure_ascii=False) + "\n")
 
-    # 4. index the sealed version + re-index the now-longer live file
+    # 4. index the now-longer live file (the appended boundary + summary); the
+    #    pre-curation state is already in the immutable fat above.
     if db_path:
         from fable.extract import fts_extract_fn
         from fable.indexer import index_vault
-        index_vault(db_path, [str(sealed)], live_file=str(live),
-                    extract_fn=fts_extract_fn)
+        index_vault(db_path, [], live_file=str(live), extract_fn=fts_extract_fn)
         from fable.db import log_op
-        log_op(db_path, "curate", file=str(live), version=version,
-               focus=len(ordered), post_tokens=post_tokens)
+        log_op(db_path, "curate", file=str(live), focus=len(ordered),
+               post_tokens=post_tokens)
 
     sid = ctx.get("sessionId") or live.stem
-    return {"ok": True, "version": version, "sealed": str(sealed),
+    return {"ok": True, "version": version, "sealed": sealed,
             "focus_count": len(ordered), "pre_tokens": pre_tokens,
             "post_tokens": post_tokens, "wall_uuid": wall_uuid,
             "summary_uuid": anchor_uuid,

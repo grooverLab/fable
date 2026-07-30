@@ -130,5 +130,64 @@ class TestThreadConcepts(unittest.TestCase):
         self.assertEqual(n1, n2)
 
 
+    # ── the skip guard ────────────────────────────────────────────────────
+    # index_terms is a FULL-corpus rebuild: 88.0s and 1,167 MB peak on the real
+    # 1.6 GB index, run at boot and every 30 minutes whether anything changed or
+    # not. It is skipped when its inputs are unchanged. Three failure modes here
+    # are all SILENT, so each gets a test: the skip never firing (no gain), the
+    # skip firing when it should not (terms go stale and search quietly ranks on
+    # them), and a changed top_k serving another run's rows.
+
+    def test_skip_fires_when_nothing_changed(self):
+        first = index_terms(self.dbpath, top_k=5)
+        self.assertFalse(first.get("skipped"), "first call must build")
+        second = index_terms(self.dbpath, top_k=5)
+        self.assertTrue(second.get("skipped"), "unchanged corpus must skip")
+        self.assertEqual(first["terms"], second["terms"])
+        self.assertEqual(first["threads"], second["threads"])
+
+    def test_skip_leaves_the_table_byte_identical(self):
+        index_terms(self.dbpath, top_k=5)
+        conn = fdb.connect(self.dbpath)
+        before = conn.execute("SELECT term, kind, prompt_id, count, score "
+                              "FROM terms ORDER BY prompt_id, kind, term"
+                              ).fetchall()
+        conn.close()
+        index_terms(self.dbpath, top_k=5)
+        conn = fdb.connect(self.dbpath)
+        after = conn.execute("SELECT term, kind, prompt_id, count, score "
+                             "FROM terms ORDER BY prompt_id, kind, term"
+                             ).fetchall()
+        conn.close()
+        self.assertEqual(before, after)
+
+    def test_force_bypasses_the_skip(self):
+        index_terms(self.dbpath, top_k=5)
+        again = index_terms(self.dbpath, top_k=5, force=True)
+        self.assertFalse(again.get("skipped"), "force must always rebuild")
+
+    def test_a_new_record_busts_the_fingerprint(self):
+        """Stale terms are the dangerous outcome: search and the scout rank on
+        this table, so a missed rebuild degrades recall with nothing failing."""
+        index_terms(self.dbpath, top_k=5)
+        conn = fdb.connect(self.dbpath)
+        conn.execute(
+            "INSERT INTO records(uuid, prompt_id, type, role, ts, is_sidechain,"
+            " file_id, lineno, offset, length, fidelity, text_bytes,"
+            " has_images, block_kinds, session_id) VALUES"
+            "('probe-uuid','p1','user','user','2026-07-28T00:00:00Z',0,1,99,0,"
+            " 10,'full',10,0,'text','s')")
+        conn.commit()
+        conn.close()
+        self.assertFalse(index_terms(self.dbpath, top_k=5).get("skipped"),
+                         "a changed corpus must rebuild, not serve stale terms")
+
+    def test_a_different_top_k_rebuilds(self):
+        """top_k decides how many concepts survive per thread, so a cached run
+        at another k is the wrong table."""
+        index_terms(self.dbpath, top_k=5)
+        self.assertFalse(index_terms(self.dbpath, top_k=9).get("skipped"))
+
+
 if __name__ == "__main__":
     unittest.main()

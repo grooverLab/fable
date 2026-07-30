@@ -407,8 +407,17 @@ def generate_card(db_path: str, prompt_id: str, provider="openrouter",
     try:
         card = parse_card(reply)
     except CardError:
-        repair = (prompt + "\n\nYour previous reply was not valid JSON. "
-                  "Reply with ONLY the JSON object.")
+        # RETRY SMALLER, NOT BIGGER. This used to append the scolding to the
+        # SAME prompt, making the retry LONGER than the attempt that just
+        # failed - so when the cause was prompt size (measured: our 8.1k-char
+        # instruction block plus a noisy thread pushes a 20B model into prose
+        # instead of JSON), the repair was guaranteed to fail the same way.
+        # Halving the thread keeps the instructions intact and removes the
+        # pressure; a shorter card beats no card.
+        half = thread_text[:max(600, len(thread_text) // 2)]
+        repair = (PROMPT.format(thread=half, taxonomy=taxonomy.prompt_block())
+                  + "\n\nYour previous reply was not valid JSON. "
+                    "Reply with ONLY the JSON object.")
         card = parse_card(complete(repair, provider=provider, **chat_kw))
     return validate_card(card, provider=provider, **chat_kw)
 
@@ -429,18 +438,101 @@ CARDER_GEN = 5  # gen 5 = widened gate — per-field critic + repair-or-drop on
 # large free OpenRouter models to round-robin across when one is congested
 # (per-model rate-limits are independent; the daily account cap is shared).
 # Skips tiny models (laguna/xs) — these are 30B+ and the 120B gpt-oss.
+# ORDERED BY MEASURED PERFORMANCE, not by size. Bake-off 2026-07-29 over five
+# REAL card prompts (13k-65k chars of thread, including the tokenizer-dump
+# thread that had been failing all day):
+#
+#   ling-3.0-flash        5/5 cards   8s avg   8.8/9 fields
+#   nemotron-nano-9b-v2   5/5 cards  44s avg   9.0/9 fields
+#   gemma-4-26b-a4b-it    3/5        31s       broke the response shape twice
+#   gpt-oss-20b (old #1)  3/5        93s       no JSON on 2 threads
+#
+# The counter-intuitive result: the BIGGEST free models were the worst.
+# nemotron-3-super-120b and nemotron-3-ultra-550b both returned no JSON on
+# every attempt - they answer, they just do not obey the output format. So this
+# list is ordered by instruction-following on the real prompt, and parameter
+# count is not a proxy for it. Re-run the bake-off before reordering.
 FREE_ROTATION = [
-    "openai/gpt-oss-120b:free",     # proven workhorse — 120B, fast, headroom
-    "qwen/qwen3-coder:free",        # coder → tightest JSON/schema adherence
-    "google/gemma-4-31b-it:free",   # baseline-quality, but congested endpoint
-    "nex-agi/nex-n2-pro:free",      # last resort — was overloaded in testing
-    # dropped: glm-4.5-air:free + kimi-k2.6:free → OpenRouter 404 (paid-only now)
+    "inclusionai/ling-3.0-flash:free",   # 5/5, 8s - fastest that never failed
+    "nvidia/nemotron-nano-9b-v2:free",   # 5/5, 44s - richest cards (9.0/9)
+    "openai/gpt-oss-20b:free",      # 3/5 and 93s: kept only as a last resort
+    "google/gemma-4-31b-it:free",   # 429s hard, but the slug is alive — worth a shot
+    # RETIRED by OpenRouter — every one of these now 404s "unavailable for free,
+    # use the paid slug" (verified live 2026-07-26). Re-add only if they return:
+    #   openai/gpt-oss-120b:free · qwen/qwen3-coder:free · nex-agi/nex-n2-pro:free
+    #   deepseek/deepseek-chat-v3.1:free · meta-llama/llama-3.3-70b-instruct:free
+    #   glm-4.5-air:free · kimi-k2.6:free
 ]
+
+
+# Infrastructure faults, NOT evidence that a thread is unparseable. Counting
+# them was a real defect: the first thread this guard set aside had four
+# failures, ALL with reason 'network', and it carded perfectly in 16.7s once
+# offered again ("Implement write spool and progressive render"). Quarantine
+# must mean "the model cannot handle this CONTENT", never "the wifi dropped".
+TRANSIENT_REASONS = ("network", "rate-limit", "db", "empty/overload")
+
+MAX_CARD_FAILS = 3          # attempts on ONE thread with ONE model before it
+#                             is set aside. Measured 2026-07-29: a single
+#                             thread had 221 failed attempts in a day - 94% of
+#                             all failures - retried from 00:00 to 23:51 while
+#                             only 7 threads were waiting behind it.
+
+
+def _quarantined(conn) -> set:
+    """Threads to skip: they have already beaten the models now in rotation.
+
+    Retrying a failure is CORRECT - a failed thread stays uncarded and is
+    naturally picked up again, which is what makes recovery automatic. What was
+    missing is a BOUND. One unparseable thread became a poison pill: the loop
+    re-selected it every 15s forever and the queue behind it never moved.
+
+    Quarantine is keyed on (thread, MODEL), not thread alone, and that is the
+    important part: a thread set aside for defeating gpt-oss-20b is offered
+    again the moment the rotation changes, because its failures are recorded
+    against a model no longer in use. So switching models re-cards exactly the
+    threads the previous model could not handle, with no manual step and no
+    permanent blacklist. A thread that ever succeeded is never quarantined."""
+    try:
+        rot = tuple(FREE_ROTATION)
+        if not rot:
+            return set()
+        ph = ",".join("?" * len(rot))
+        rp = ",".join("?" * len(TRANSIENT_REASONS))
+        # GROUP BY (prompt_id, model), not prompt_id alone. Pooling across
+        # models would quarantine a thread that failed ONCE against each of
+        # three models, which is far more likely to be three transient faults -
+        # a rate limit, a timeout - than an unparseable thread. A poison pill
+        # is a thread that one model cannot handle REPEATEDLY.
+        rows = conn.execute(
+            "SELECT prompt_id FROM card_attempts "
+            "WHERE ok = 0 AND model IN (%s) "
+            "AND COALESCE(reason,'') NOT IN (%s) "
+            "AND prompt_id NOT IN (SELECT prompt_id FROM card_attempts WHERE ok = 1) "
+            "GROUP BY prompt_id, model HAVING COUNT(*) >= ?" % (ph, rp),
+            rot + TRANSIENT_REASONS + (MAX_CARD_FAILS,)).fetchall()
+        return {r[0] for r in rows}
+    except Exception:
+        return set()          # never let the guard block carding entirely
 
 
 def _is_rate_limited(err) -> bool:
     text = str(err).lower()
     return "429" in text or "rate" in text or "quota" in text
+
+
+def _is_dead_model(err) -> bool:
+    """A model slug that will NEVER serve this request — retired free tier,
+    unknown slug, paid-only. Distinct from a 429: retrying the SAME model is
+    pointless, so the rotation must advance past it immediately.
+
+    Why this exists: OpenRouter retired gpt-oss-120b:free and the rotation only
+    advanced on _is_rate_limited(), so every attempt re-hit the dead model and
+    failed outright — 8,607 consecutive failures before anyone noticed."""
+    text = str(err).lower()
+    return ("404" in text or "unavailable for free" in text
+            or "paid version" in text or "not a valid model" in text
+            or "no endpoints found" in text)
 
 
 # ── backfill queue + stop, persisted in the DB so EVERY runner (the
@@ -526,6 +618,12 @@ def clear_pause(db_path):
 def bucket_reason(msg):
     """Map a raw provider/parse error to a coarse, chartable category."""
     m = (msg or "").lower()
+    # a retired/unknown slug — must be its own class, not "other": OpenRouter
+    # retiring gpt-oss-120b:free produced 8,607 failures that all read "other",
+    # hiding a one-line config fix behind an unhelpful bucket.
+    if any(k in m for k in ("404", "unavailable for free", "paid version",
+                            "not a valid model", "no endpoints found")):
+        return "model-gone"
     if any(k in m for k in ("401", "user not found", "invalid api key",
                             "unauthorized", "no api key", "403")):
         return "auth"
@@ -537,10 +635,23 @@ def bucket_reason(msg):
     if any(k in m for k in ("connection", "timed out", "timeout", "urlopen",
                             "refused", "network")):
         return "network"
+    # "extra data"/"delimiter"/"unterminated" are raw JSONDecodeError texts —
+    # without them a model that appends prose after the JSON reads as "other".
     if any(k in m for k in ("json", "parse", "no json object", "card",
-                            "shape")):
+                            "shape", "extra data", "delimiter",
+                            "unterminated", "invalid control character")):
         return "parse"
     return "other"
+
+
+def _clog(db_path, level, msg, detail=""):
+    """Mirror a carder event (rate-limit, failover, provider error) to the live
+    log feed so OpenRouter throttling is visible, not silent. Never raises."""
+    try:
+        from fable import logs
+        logs.log_event(db_path, "carder", level, str(msg)[:120], str(detail)[:200])
+    except Exception:
+        pass
 
 
 def log_attempt(db_path, prompt_id, provider, model, ok, reason=None):
@@ -554,6 +665,13 @@ def log_attempt(db_path, prompt_id, provider, model, ok, reason=None):
                   (prompt_id, provider, model, 1 if ok else 0, reason))
         c.commit()
         c.close()
+        try:                                          # mirror to the live feed
+            from fable import logs
+            logs.log_event(db_path, "carder", "info" if ok else "warn",
+                           ("✓ " if ok else "✗ ") + "%s/%s" % (provider, model),
+                           prompt_id if ok else (reason or "")[:200])
+        except Exception:
+            pass
     except Exception:
         pass
 
@@ -610,8 +728,11 @@ def run_cards(db_path: str, limit: int = 0, min_tokens: int = 200,
             args.append(session)
         sql += "ORDER BY t.est_tokens DESC"
         rows = conn.execute(sql, args).fetchall()
+        quarantined = _quarantined(conn)
     finally:
         conn.close()
+    if quarantined:
+        rows = [r for r in rows if r[0] not in quarantined]
 
     def _persist_state(extra):
         # progress lives in the DB so ANY ui (dashboard, CLI, another
@@ -700,19 +821,27 @@ def run_cards(db_path: str, limit: int = 0, min_tokens: int = 200,
                 break
             except (OpenRouterError, ProviderError) as e:
                 last_err = e
-                if _is_rate_limited(e) and attempt < thread_retries:
+                if ((_is_rate_limited(e) or _is_dead_model(e))
+                        and attempt < thread_retries):
                     rot_i += 1   # this free model is congested — try the next
+                    nxt = rotation[rot_i % len(rotation)]
                     if rot_i % len(rotation) == 0:
                         wait = backoff_schedule[
                             min(attempt, len(backoff_schedule) - 1)]
+                        _clog(db_path, "warn", "rate-limited: all %d free models "
+                              "congested — backing off %ss" % (len(rotation), wait))
                         if on_progress:
                             on_progress(f"  all {len(rotation)} free models "
                                         f"rate-limited — backing off {wait}s")
                         sleep_fn(wait)
-                    elif on_progress:
-                        on_progress("  rate-limited — failover to "
-                                    + rotation[rot_i % len(rotation)])
+                    else:
+                        _clog(db_path, "warn", "rate-limited on %s — failover to %s"
+                              % (resolved_model, nxt))
+                        if on_progress:
+                            on_progress("  rate-limited — failover to " + nxt)
                     continue
+                _clog(db_path, "warn", "provider error on %s" % resolved_model,
+                      str(e)[:160])           # a non-rate-limit failure, LOUD
                 break
             except CardError as e:
                 last_err = e
@@ -857,6 +986,57 @@ def store_tags(conn, prompt_id: str, tags: list, source: str, model: str,
     conn.commit()
 
 
+def reindex_cards_fts(db_path: str) -> int:
+    """Repair/backfill the kind='card' FTS index from the cards table. The carder
+    writes one card FTS row per card, but reconcile() historically wiped them all
+    (their synthetic card:<pid> uuids aren't in `records`), leaving card-only search
+    dead. This re-populates every card. Idempotent; safe to re-run. Returns count."""
+    import json as _json
+    from fable import db as _fdb
+
+    def _flat(s):
+        try:
+            v = _json.loads(s or "[]")
+        except Exception:
+            return ""
+        if isinstance(v, list):
+            out = []
+            for x in v:
+                if isinstance(x, str):
+                    out.append(x)
+                elif isinstance(x, (list, tuple)):
+                    out.extend(str(y) for y in x)
+                elif isinstance(x, dict):
+                    out.extend(str(y) for y in x.values())
+                else:
+                    out.append(str(x))
+            return " ".join(out)
+        return str(v or "")
+
+    conn = _fdb.connect(db_path)
+    conn.execute("PRAGMA busy_timeout=30000")   # wait out a concurrent serve writer
+    n = 0
+    try:
+        rows = conn.execute(
+            "SELECT prompt_id, title, topics, decisions, summary, ideas, features,"
+            " lessons, gotchas, open_questions, directives, cues, salient_entities"
+            " FROM cards").fetchall()
+        for r in rows:
+            pid = r[0]
+            content = "\n".join([r[1] or "", _flat(r[2]), _flat(r[3]), r[4] or "",
+                                 _flat(r[5]), _flat(r[6]), _flat(r[7]), _flat(r[8]),
+                                 _flat(r[9]), _flat(r[10]), _flat(r[11]), _flat(r[12])])
+            conn.execute("DELETE FROM fts WHERE uuid = ?", ("card:%s" % pid,))
+            conn.execute(
+                "INSERT INTO fts(content, uuid, prompt_id, kind) VALUES(?,?,?,?)",
+                (content, "card:%s" % pid, pid, "card"))
+            n += 1
+        conn.commit()
+    finally:
+        conn.close()
+    return n
+
+
 def run_tag_backfill(db_path: str, limit: int = 0, provider="openrouter",
                      model=None, on_progress=None, should_stop=None,
                      thread_retries: int = 3, backoff_schedule=RUN_BACKOFFS,
@@ -907,7 +1087,8 @@ def run_tag_backfill(db_path: str, limit: int = 0, provider="openrouter",
                 break
             except (OpenRouterError, ProviderError) as e:
                 last_err = e
-                if _is_rate_limited(e) and attempt < thread_retries:
+                if ((_is_rate_limited(e) or _is_dead_model(e))
+                        and attempt < thread_retries):
                     rot_i += 1
                     if rot_i % len(rotation) == 0:
                         sleep_fn(backoff_schedule[

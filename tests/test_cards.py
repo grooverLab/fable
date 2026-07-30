@@ -21,6 +21,12 @@ GOOD_CARD = {
     "summary": "Rewrote the pivot scan; 14 tests green.",
 }
 
+# gen-5 carder gates cards with gated fields (GOOD_CARD has `decisions`): each
+# card = a generate call THEN a critic call. This is the critic's "no drops"
+# reply, interleaved after every generated card so the mock script doesn't dry
+# up mid-run. (The critic is safe-fail, but a missing GENERATE response is not.)
+CRITIC_OK = json.dumps({"drop": []})
+
 
 class TestParseCard(unittest.TestCase):
     def test_plain_json(self):
@@ -74,11 +80,17 @@ class TestRunCards(MockServerBase):
         super().tearDown()
 
     def kw(self):
-        return dict(model="test-model", api_key="test-key",
+        # ':free' suffix required — chat() refuses billable slugs unless the user
+        # opts in (FABLE_ALLOW_PAID). A bare fake slug would be refused before the
+        # mock server ever saw it, silently changing what these tests measure.
+        return dict(model="test-model:free", api_key="test-key",
                     base_url=self.base, retry_wait=0.01)
 
     def test_generates_and_stores_cards(self):
-        self.server.script = [(200, ok_body(json.dumps(GOOD_CARD)))] * 2
+        self.server.script = [
+            (200, ok_body(json.dumps(GOOD_CARD))), (200, ok_body(CRITIC_OK)),
+            (200, ok_body(json.dumps(GOOD_CARD))), (200, ok_body(CRITIC_OK)),
+        ]
         stats = run_cards(self.dbpath, **self.kw())
         self.assertEqual(stats["generated"], 2)
         conn = fdb.connect(self.dbpath)
@@ -89,7 +101,10 @@ class TestRunCards(MockServerBase):
         self.assertEqual(rows[0][2], "openrouter")
 
     def test_resume_skips_existing(self):
-        self.server.script = [(200, ok_body(json.dumps(GOOD_CARD)))] * 2
+        self.server.script = [
+            (200, ok_body(json.dumps(GOOD_CARD))), (200, ok_body(CRITIC_OK)),
+            (200, ok_body(json.dumps(GOOD_CARD))), (200, ok_body(CRITIC_OK)),
+        ]
         run_cards(self.dbpath, **self.kw())
         stats = run_cards(self.dbpath, **self.kw())
         self.assertEqual(stats["generated"], 0)
@@ -97,9 +112,11 @@ class TestRunCards(MockServerBase):
 
     def test_repair_retry_on_invalid_json(self):
         self.server.script = [
-            (200, ok_body("not json at all")),
-            (200, ok_body(json.dumps(GOOD_CARD))),   # repair for thread 1
-            (200, ok_body(json.dumps(GOOD_CARD))),   # thread 2
+            (200, ok_body("not json at all")),       # gen 1 -> invalid JSON
+            (200, ok_body(json.dumps(GOOD_CARD))),   # JSON-repair 1 -> good
+            (200, ok_body(CRITIC_OK)),               # critic 1 -> no drops
+            (200, ok_body(json.dumps(GOOD_CARD))),   # gen 2 -> good
+            (200, ok_body(CRITIC_OK)),               # critic 2 -> no drops
         ]
         stats = run_cards(self.dbpath, **self.kw())
         self.assertEqual(stats["generated"], 2)
@@ -114,21 +131,40 @@ class TestRunCards(MockServerBase):
         self.assertEqual(stats["generated"], 1)
         self.assertEqual(stats["failed"], 1)
 
-    def test_run_level_backoff_retries_same_thread(self):
-        # chat-level retries off (retries=0): a 429 surfaces immediately and
-        # the run-level loop must back off and retry the SAME thread
+    # cards have NO gated fields here (decisions=[]) so the critic call is
+    # skipped — these tests exercise purely the rate-limit retry path.
+    PLAIN = json.dumps(dict(GOOD_CARD, type="workflow", decisions=[]))
+
+    def test_rate_limit_fails_over_to_next_model(self):
+        # a congested free model (429) must not fail the thread. With retries=0
+        # (chat itself does not retry), the run-level loop FAILS OVER to the next
+        # model in the rotation and retries the SAME thread — with no sleep.
         self.server.script = [
-            (429, {"error": "rate"}),
-            (200, ok_body(json.dumps(GOOD_CARD))),   # thread 1, attempt 2
-            (200, ok_body(json.dumps(GOOD_CARD))),   # thread 2
+            (429, {"error": "rate"}),                # model 1 congested
+            (200, ok_body(self.PLAIN)),              # thread 1 retried on model 2
+            (200, ok_body(self.PLAIN)),              # thread 2
         ]
         waits = []
         stats = run_cards(self.dbpath, retries=0, thread_retries=2,
                           backoff_schedule=[0.01, 0.02],
                           sleep_fn=waits.append, **self.kw())
-        self.assertEqual(stats["generated"], 2)
+        self.assertEqual(stats["generated"], 2)   # both carded despite the 429
         self.assertEqual(stats["failed"], 0)
-        self.assertEqual(waits, [0.01])
+        self.assertEqual(waits, [])               # failover, not backoff
+
+    def test_backoff_only_after_all_models_rate_limited(self):
+        # the run-level backoff sleep fires once a 429 has cycled through EVERY
+        # model in the rotation (robust to the rotation's length).
+        from fable.cards import FREE_ROTATION
+        n = len(dict.fromkeys(["test-model:free"] + FREE_ROTATION))
+        self.server.script = ([(429, {"error": "rate"})] * n
+                              + [(200, ok_body(self.PLAIN))])
+        waits = []
+        stats = run_cards(self.dbpath, retries=0, thread_retries=n, limit=1,
+                          backoff_schedule=[0.01], sleep_fn=waits.append,
+                          **self.kw())
+        self.assertEqual(stats["generated"], 1)
+        self.assertEqual(waits, [0.01])           # one backoff after the cycle
 
     def test_abort_after_consecutive_hard_failures(self):
         # persistent 429s (daily cap): do not burn the whole list — abort

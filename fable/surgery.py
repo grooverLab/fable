@@ -16,6 +16,7 @@ from fable import db as fdb
 from fable.jsonl import iter_records
 from fable.prune import (backup as vault_backup, rebuild_chain, validate,
                          _atomic_write, PruneGateError)
+from fable.recall import CHARS_PER_TOKEN
 
 
 def suggestions(db_path: str, session_id: str, limit: int = 40) -> List[dict]:
@@ -115,7 +116,7 @@ def plan(db_path: str, live_path: str, drops: List[str]) -> dict:
         "threads_dropped": len(drops),
         "messages_removed": removed,
         "bytes_removed": removed_bytes,
-        "est_tokens_removed": removed_bytes // 4,
+        "est_tokens_removed": removed_bytes // CHARS_PER_TOKEN,
         "messages_kept": len(kept),
         "reparented": reparented,
     })
@@ -180,4 +181,7 @@ def apply(db_path: str, live_path: str, drops: List[str],
     report["reindexed"] = True
     fdb.log_op(db_path, "surgery", file=str(live), drops=len(drops),
                removed=report.get("messages_removed"))
+    from fable import receipts          # SHA-256 trust receipt + drift-gated undo
+    receipts.record(db_path, "surgery", str(live), backup=str(backup_path),
+                    version=version)
     return report

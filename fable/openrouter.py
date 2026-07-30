@@ -10,7 +10,11 @@ import urllib.error
 import urllib.request
 
 DEFAULT_BASE_URL = "https://openrouter.ai/api/v1"
-DEFAULT_MODEL = "google/gemma-4-31b-it:free"
+# the only free slug still serving as of 2026-07-26 (gemma-4-31b:free 429s hard,
+# gpt-oss-120b:free / qwen3-coder:free / nex-n2-pro:free were retired to paid-only)
+# Measured 2026-07-29 over five real card prompts: 5/5 cards at 8s average
+# vs gpt-oss-20b's 3/5 at 93s. See cards.FREE_ROTATION for the full table.
+DEFAULT_MODEL = "inclusionai/ling-3.0-flash:free"
 
 
 class OpenRouterError(Exception):
@@ -95,6 +99,60 @@ def _throttle():
     _last_call[0] = time.monotonic()
 
 
+def paid_allowed() -> bool:
+    """True only if the user DELIBERATELY opted into billable models.
+    Default false: fable never starts spending on its own (see chat())."""
+    return str(os.environ.get("FABLE_ALLOW_PAID", "")).strip().lower() in (
+        "1", "true", "yes", "on")
+
+
+_FREE_IDS = {"t": 0.0, "ids": frozenset()}
+
+
+def free_model_ids(timeout: float = 8.0) -> frozenset:
+    """Slugs OpenRouter prices at ZERO right now, from its own catalogue.
+
+    Returns an EMPTY set on any failure, which callers must read as "unknown",
+    never as "nothing is free" — is_free_model() only ever widens what's allowed
+    with this, so an unreachable catalogue degrades to the suffix rule rather
+    than to letting a paid model through. Cached ~1h."""
+    now = time.time()
+    if _FREE_IDS["ids"] and now - _FREE_IDS["t"] < 3600:
+        return _FREE_IDS["ids"]
+    ids = set()
+    try:
+        req = urllib.request.Request(DEFAULT_BASE_URL + "/models",
+                                     headers={"User-Agent": "fable/free-ids"})
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            cat = json.loads(r.read().decode("utf-8"))
+        for m in (cat.get("data") or []):
+            pr = m.get("pricing") or {}
+            try:
+                if float(pr.get("prompt", 1)) == 0 and \
+                        float(pr.get("completion", 1)) == 0:
+                    ids.add(m.get("id"))
+            except (TypeError, ValueError):
+                continue
+    except Exception:
+        return _FREE_IDS["ids"] or frozenset()   # keep any warm cache
+    _FREE_IDS.update(t=now, ids=frozenset(ids))
+    return _FREE_IDS["ids"]
+
+
+def is_free_model(model) -> bool:
+    """Is this slug free to call? PRICE is the truth, not the name.
+
+    ':free' is only a naming convention — OpenRouter also serves genuinely
+    zero-priced slugs without it (openrouter/free, the lyria previews), and a
+    suffix-only rule refused those while telling the user they were free. So the
+    fast path stays the suffix (no network on the hot path), and anything else is
+    checked against the catalogue's actual prices."""
+    m = str(model or "")
+    if m.endswith(":free"):
+        return True
+    return m in free_model_ids()
+
+
 def chat(messages, model=None, api_key=None, base_url=None,
          max_tokens=1024, temperature=0.2, retries=3,
          retry_wait=2.0) -> str:
@@ -106,6 +164,19 @@ def chat(messages, model=None, api_key=None, base_url=None,
             "no API key. Set OPENROUTER_API_KEY in the environment or in "
             "fable/.env (see .env.example), then re-run.")
     model = model or os.environ.get("OPENROUTER_MODEL", DEFAULT_MODEL)
+    # ── NO AUTONOMOUS PAID SPEND ──────────────────────────────────────────────
+    # Every OpenRouter call funnels through here, so this is the one place a
+    # retired free slug could quietly turn into a billable one. OpenRouter's 404
+    # for a dead free model literally reads "use this slug instead: <paid slug>",
+    # so any well-meaning fallback that followed that hint would start charging
+    # without the user ever choosing it. fable does not spend money on its own:
+    # it says the model is gone and lets the user pick a live free one.
+    if not is_free_model(model) and not paid_allowed():
+        raise OpenRouterError(
+            "refusing to call %r: OpenRouter does not price it at zero and "
+            "fable never spends money on its own. Pick a currently-free model "
+            "(the dashboard lists them live from /api/models/free), or set "
+            "FABLE_ALLOW_PAID=1 to opt in deliberately." % (model,))
     base_url = base_url or os.environ.get("OPENROUTER_BASE_URL",
                                           DEFAULT_BASE_URL)
 

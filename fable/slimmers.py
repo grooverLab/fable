@@ -26,6 +26,8 @@ Deliberately NOT here yet (need judgement / more care, tracked separately):
 """
 import json
 
+from fable.recall import CHARS_PER_TOKEN
+
 
 def _blocks(msg):
     """The content blocks of a record, or [] if it has none / is plain text."""
@@ -107,7 +109,7 @@ def analyze(messages):
 
     out = []
     for c in (dup, sup, thinking):  # default-ON categories first
-        c["tokens"] = c["bytes"] // 4
+        c["tokens"] = c["bytes"] // CHARS_PER_TOKEN
         out.append(c)
     return out
 
@@ -117,9 +119,11 @@ def analyze_session(live_path):
     from fable.jsonl import iter_records
     msgs = [rec.obj for rec in iter_records(str(live_path))]
     cats = analyze(msgs)
+    for c in cats:                          # UI shows per-category tokens; analyze() emits bytes
+        c["tokens"] = c["bytes"] // CHARS_PER_TOKEN
     total = sum(c["bytes"] for c in cats)
     return {"categories": cats, "reclaimable_bytes": total,
-            "reclaimable_tokens": total // 4}
+            "reclaimable_tokens": total // CHARS_PER_TOKEN}
 
 
 _STUB = "[fable: slimmed — recover from the vault]"
@@ -181,22 +185,49 @@ def apply(messages, selected):
     return msgs, n
 
 
-def apply_session(live_path, selected, backup_dir, db_path=None):
-    """Slim the SELECTED categories in a live transcript, in place. Seals the
-    pre-slim file to the vault FIRST (so it's fully recoverable), then rewrites
-    the live file with the stubbed blocks, then reindexes. Signed thinking and
-    the parent chain survive (apply never touches them). Returns a report."""
+def apply_session(live_path, selected, backup_dir=None, db_path=None,
+                  force=False):
+    """Slim the SELECTED categories in a live transcript, in place.
+
+    Durability is the immutable full-fat vault — one append-only file per
+    session, kept current by the Stop / PreCompact hooks — NOT a per-prune
+    v0/vN seal. So, mirroring ``prune.prune_file``: fold the live tail into the
+    index, catch the fat up to byte parity (``fat.sync_session`` — which also
+    re-points each record to its immutable fat copy), then GATE — refuse to slim
+    unless every record already has a full-fidelity copy in the fat. Only then
+    rewrite the live file with the stubbed blocks and reindex; the fat copy
+    (generation -1) wins on recall, so nothing is lost. Signed thinking and the
+    parent chain survive (apply never touches them).
+
+    ``backup_dir`` is accepted for back-compat but is no longer written — the
+    old seal landed inside the vault and duplicated what the fat already holds.
+    Returns a report."""
     import json
     import os
     from pathlib import Path
     from fable.jsonl import iter_records
-    from fable.prune import backup
     live = str(live_path)
     msgs = [rec.obj for rec in iter_records(live)]
     new_msgs, n = apply(msgs, set(selected or []))
     if not n:
         return {"ok": False, "reason": "nothing selected / nothing to slim"}
-    version, sealed = backup(Path(live), Path(backup_dir))   # → vault, recoverable
+    # ── durability via the fat, not a seal (same model prune_file uses) ──
+    fat_synced = None
+    if db_path:
+        from fable import fat as _fat
+        from fable.prune import check_evict_gate
+        from fable.extract import fts_extract_fn
+        from fable.indexer import index_vault
+        sid = Path(live).stem            # real session: stem == session_id
+        # 1. fold the live file's newest turns into the index (the tail the Stop
+        #    hook may not have synced yet) so parity can be complete.
+        index_vault(db_path, [], live_file=live, extract_fn=fts_extract_fn,
+                    rebuild=False)
+        # 2. append everything new to the immutable fat — the backup itself.
+        fat_synced = _fat.sync_session(db_path, sid)
+        # 3. parity gate — refuse to slim unless every evicted record already
+        #    has an immutable, full-fidelity copy in the fat vault.
+        check_evict_gate(Path(live), db_path, force=force)
     tmp = live + ".fbtmp"
     with open(tmp, "w", encoding="utf-8") as f:
         for m in new_msgs:
@@ -207,10 +238,18 @@ def apply_session(live_path, selected, backup_dir, db_path=None):
         try:
             from fable.indexer import index_vault
             from fable.extract import fts_extract_fn
-            index_vault(db_path, [str(sealed)], live_file=live,
-                        extract_fn=fts_extract_fn)
+            index_vault(db_path, [], live_file=live, extract_fn=fts_extract_fn)
             reindexed = True
         except Exception:
             pass
-    return {"ok": True, "version": version, "blocks_slimmed": n,
-            "sealed": str(sealed), "reindexed": reindexed}
+    # SHA-256 trust receipt. api_receipts' docstring claims to cover "surgery/
+    # prune", but only surgery.py was recording one - so a slim left no audit
+    # trail and no entry for the drift-gated undo, even though the fat vault
+    # holds the original. Best-effort by contract: record() never raises, so an
+    # audit failure can never break the operation it audits.
+    if db_path:
+        from fable import receipts
+        receipts.record(db_path, "slim", live,
+                        backup=(fat_synced or {}).get("path"))
+    return {"ok": True, "fat_synced": fat_synced, "blocks_slimmed": n,
+            "backup": (fat_synced or {}).get("path"), "reindexed": reindexed}

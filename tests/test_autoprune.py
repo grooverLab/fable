@@ -36,7 +36,9 @@ class TestAutoPrune(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.mkdtemp()
         self.db = os.path.join(self.dir, "fable.db")
-        self.live = write_jsonl(os.path.join(self.dir, "live.jsonl"),
+        # name the live after the records' sessionId so the fat-sync keys
+        # match (real sessions: <session_id>.jsonl with sessionId == stem)
+        self.live = write_jsonl(os.path.join(self.dir, "test-session.jsonl"),
                                 fat_corpus())
         index_vault(self.db, [], live_file=self.live,
                     extract_fn=fts_extract_fn)
@@ -82,10 +84,12 @@ class TestAutoPrune(unittest.TestCase):
         self.assertIn("auto-prune", out.get("system_message", ""))
         self.assertIn("claude --resume", out["system_message"])
         self.assertLess(os.path.getsize(self.live), before * 0.2)
-        # vault backup sealed somewhere under the fallback root
+        # the full-fat vault was synced (no v0/vN slice sealed)
         import glob
-        self.assertTrue(glob.glob(os.path.join(
-            self.dir, "vault", "**", "v0-raw.jsonl"), recursive=True))
+        fats = glob.glob(os.path.join(self.dir, "vault", "**", "*.jsonl"),
+                         recursive=True)
+        self.assertTrue(fats)
+        self.assertFalse(any("v0-raw" in f or "-pruned" in f for f in fats))
         # immediate second call: cooldown suppresses
         out2 = self._run()
         self.assertNotIn("system_message", out2)

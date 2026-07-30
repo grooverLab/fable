@@ -14,10 +14,12 @@ Wire-up (settings.json):
 The handler is fail-quiet by design: a hook must NEVER break a live
 session, so all errors are swallowed into the hook log.
 """
+import datetime
 import json
 import os
 import re
 import sys
+import time
 import traceback
 from pathlib import Path
 
@@ -30,6 +32,11 @@ def _log(db_path, msg):
     except OSError:
         pass
 
+
+# Claude Code hard-kills a UserPromptSubmit hook at 30s and throws the
+# output away. 6s leaves ample headroom and keeps a busy machine feeling
+# responsive: a missing scout pointer is invisible, a 30s stall is not.
+_SCOUT_BUDGET_S = 6.0
 
 CHECKPOINT_TRACK_CAP = 300
 CHECKPOINT_MAX_BYTES = 5_000_000
@@ -147,6 +154,91 @@ def _context_pct(transcript: str) -> float:
     return 0.0
 
 
+_WIKILINK = re.compile(r"\[\[[^\]\[]+\]\]")
+
+
+def _last_assistant_text(transcript):
+    """Text of the most recent assistant message (concatenated text blocks)."""
+    try:
+        size = os.path.getsize(transcript)
+        with open(transcript, "rb") as f:
+            f.seek(max(0, size - 300_000))
+            tail = f.read().decode("utf-8", "replace").splitlines()
+    except OSError:
+        return ""
+    for line in reversed(tail):
+        if '"assistant"' not in line:
+            continue
+        try:
+            obj = json.loads(line)
+        except ValueError:
+            continue
+        msg = obj.get("message")
+        if not isinstance(msg, dict) or msg.get("role") != "assistant":
+            continue
+        c = msg.get("content")
+        if isinstance(c, str):
+            return c
+        if isinstance(c, list):
+            return " ".join(x.get("text", "") for x in c
+                            if isinstance(x, dict) and x.get("type") == "text")
+    return ""
+
+
+def _protocol_gate_notice(db_path):
+    """Proactive primer for the Claude Memory Protocol. When enabled, remind the
+    model each turn to FOLLOW the protocol — a qualitative directive only. It
+    deliberately reveals NO enforcement mechanics (no density formula, thresholds,
+    or rejection consequence): exposing the bar invites tagging to the minimum and
+    turns genuine externalisation into a number-hitting game. The model should
+    externalise richly because that is the practice, not to clear a known gate."""
+    from fable import paths
+    cfg = paths.load_config()
+    if not cfg.get("protocol_gate"):
+        return ""
+    return (
+        '<memory-protocol active="true">\n'
+        "Follow the Claude Memory Protocol to the letter this turn. Think out loud "
+        "in your prose: state your intent, the decision and what you rejected, your "
+        "assumptions, and what you found — your text is the only record future "
+        "sessions can read. Tag the real entities as you write with [[wikilinks]]: "
+        "[[Operatives]] (base-form verbs), [[Targets]] (full project-relative file "
+        "paths), [[Concepts]] (domain terms, error types). Reuse one tag for one "
+        "thing; never tag inside code or on common words. Externalise genuinely and "
+        "throughout — not as an afterthought.\n"
+        "</memory-protocol>")
+
+
+def _protocol_gate(db_path, transcript):
+    """Claude Memory Protocol enforcement. If enabled and the final assistant
+    message is SUBSTANTIVE, require [[wikilink]] DENSITY scaled to its length — not
+    mere presence (one tag in a long answer defeats the indexing). DISTINCT tags
+    are counted (repetition can't game it), and fenced/inline code is excluded
+    (prose only — the protocol tags prose, never code). Returns a block reason, or
+    None to allow. Tunable: protocol_gate_chars_per_link (default 300, lower =
+    stricter), protocol_gate_min (default 3)."""
+    from fable import paths
+    cfg = paths.load_config()
+    if not cfg.get("protocol_gate") or not transcript:
+        return None
+    text = _last_assistant_text(transcript)
+    prose = re.sub(r"```.*?```", " ", text, flags=re.S)   # drop fenced code blocks
+    prose = re.sub(r"`[^`]*`", " ", prose)                # drop inline code
+    prose = re.sub(r"\s+", " ", prose).strip()
+    if len(prose) < 400:                                  # short replies exempt
+        return None
+    distinct = len(set(m.lower() for m in _WIKILINK.findall(text)))
+    per = max(120, int(cfg.get("protocol_gate_chars_per_link", 300)))
+    need = max(int(cfg.get("protocol_gate_min", 3)), len(prose) // per)
+    if distinct >= need:
+        return None
+    return ("⛔ Claude Memory Protocol: %d distinct [[wikilink]](s) across ~%d chars "
+            "of prose — this length needs ≥%d. Presence isn't enough: tag the actual "
+            "entities — [[Operatives]] (base-form verbs), [[Targets]] (full file "
+            "paths), [[Concepts]] (domain terms / error types) — across your intent, "
+            "decisions, findings and files, then finish." % (distinct, len(prose), need))
+
+
 def _auto_prune(db_path: str, payload: dict):
     """When enabled (Settings tab), prune the live transcript automatically
     once context crosses the configured threshold — and tell the user how
@@ -204,8 +296,8 @@ def _auto_prune(db_path: str, payload: dict):
     fdb.log_op(db_path, "autoprune", session=session, pct=round(pct, 1),
                before=before, after=after)
     return (f"fable auto-prune: context at {pct:.0f}% — transcript slimmed "
-            f"{before / 1e6:.1f}MB → {after / 1e6:.1f}MB (vault backup "
-            f"sealed; nothing lost). To load the slim session: /exit then "
+            f"{before / 1e6:.1f}MB → {after / 1e6:.1f}MB (full-fat vault "
+            f"synced; nothing lost). To load the slim session: /exit then "
             f"`claude --resume {session}`")
 
 
@@ -235,7 +327,7 @@ def _ensure_session_row(db_path, transcript):
     sid = os.path.basename(transcript)
     if sid.endswith(".jsonl"):
         sid = sid[:-6]
-    conn = fdb.connect(db_path)
+    conn = _telemetry_conn(db_path, 3000)   # bounded: retried next fire
     try:
         if conn.execute("SELECT 1 FROM sessions WHERE session_id=?",
                         (sid,)).fetchone():
@@ -314,7 +406,7 @@ def _capture_task(db_path, payload):
     proj = os.path.basename(payload.get("cwd") or "") or None
     ts = _t.strftime("%Y-%m-%dT%H:%M:%S")
     try:
-        conn = fdb.connect(db_path)
+        conn = _telemetry_conn(db_path, 3000)   # bounded: ledger also rebuilds from the vault
         conn.execute(tasktime._TASKS_DDL)
         if tool == "TaskCreate":
             desc = inp.get("description") or ""
@@ -373,6 +465,9 @@ _GENERIC_ENT = {
     "sql", "json", "yaml", "html", "css", "git", "node", "npm", "docker",
     "read-only", "up-to-date", "auto-complete", "real-time", "end-to-end"}
 _SCOUT_FLOOR = 70   # hold unless confident; below 70 is not a good-enough sign
+_SCOUT_AGREE_BONUS = 12  # lift when BOTH retrievers surface the same thread —
+#   convergence is evidence, and it used to be discarded by a plain max(). Like
+#   _SCOUT_FLOOR this is hand-set, pending a fit over the scout_fires log.
 #                     to push. The cosine band (recall._COS_*) is set so genuine
 #                     matches read ~75-100% and noise reads <50%.
 
@@ -548,24 +643,45 @@ def _project_mature(db_path, project):
         return True
 
 
+def _telemetry_conn(db_path, ms=250):
+    """A connection for NON-CRITICAL writes that must never delay the user.
+
+    fdb.connect sets busy_timeout=20000, which is right for real work but wrong
+    here: the hook runs inside Claude Code's 30s budget, and serve's background
+    loops (discover, sweep, carder) hold the write lock for seconds on a large
+    vault. A measured INSERT into scout_fires took 8.3s while its COMMIT took
+    0.00s — pure lock wait — and that grows with the corpus, which is exactly
+    why the prompt hook started timing out as the vault got bigger.
+
+    Telemetry is worth strictly less than the user's turn: wait briefly, then
+    give up and lose the row."""
+    from fable import db as fdb
+    conn = fdb.connect(db_path)
+    try:
+        conn.execute("PRAGMA busy_timeout=%d" % int(ms))
+    except Exception:
+        pass
+    return conn
+
+
 def _log_scout_fire(db_path, session_id, hits, query):
     """Record what the scout surfaced, so we can measure whether it got used
-    (precision = used/fires → calibrates the floor). Never raises."""
+    (precision = used/fires → calibrates the floor). Never raises, and never
+    blocks the turn — a dropped telemetry row is cheaper than a stalled prompt."""
     try:
         import datetime
-        from fable import db as fdb
+        from fable import spool
         now = datetime.datetime.now(datetime.timezone.utc).isoformat()
-        conn = fdb.connect(db_path)
-        try:
-            for h in hits:
-                conn.execute(
-                    "INSERT INTO scout_fires(session_id, prompt_id, score_pct,"
-                    " query, created_at) VALUES(?,?,?,?,?)",
-                    (session_id, h.get("prompt_id"), h.get("score_pct"),
-                     (query or "")[:200], now))
-            conn.commit()
-        finally:
-            conn.close()
+        # SPOOLED, not written. The direct INSERT here measured 8.30s against a
+        # 0.00s COMMIT — the whole cost was waiting for SQLite's single writer
+        # lock, held by serve's background loops, and it lengthened as the vault
+        # grew. Appending a line cannot block on another process; serve applies
+        # it later, where waiting is free.
+        for h in hits:
+            spool.append("scout_fire", session_id=session_id,
+                         prompt_id=h.get("prompt_id"),
+                         score_pct=h.get("score_pct"),
+                         query=(query or "")[:200], created_at=now)
     except Exception:
         pass
 
@@ -582,14 +698,16 @@ def _mark_scout_conversion(db_path, payload):
         pid = ti.get("prompt_id") or ti.get("uuid") or ti.get("block_id") or ""
         if not pid:
             return
-        from fable import db as fdb
-        conn = fdb.connect(db_path)
-        try:
-            conn.execute("UPDATE scout_fires SET used=1 WHERE prompt_id=?"
-                         " AND used=0", (pid,))
-            conn.commit()
-        finally:
-            conn.close()
+        # Spooled for the same reason as the fire itself — a conversion is
+        # telemetry and must never cost the user a turn. The scoping (credit only
+        # the most recent unused fire for this thread IN THIS SESSION, never every
+        # historical row) lives in spool._apply, so the deferred write keeps the
+        # exact semantics: an unscoped UPDATE would credit a fire from query A for
+        # an open that followed query B, corrupting the (query, candidate, used)
+        # triple this table exists to collect.
+        from fable import spool
+        spool.append("scout_conversion", prompt_id=pid,
+                     session_id=payload.get("session_id") or "")
     except Exception:
         pass
 
@@ -607,8 +725,18 @@ def _scout_hold(db_path, prompt, reason):
     return ""
 
 
-def _scout(db_path, payload):
-    """Staged proactive-recall gate. Returns a <fable-scout> teaser or ''."""
+def _scout(db_path, payload, budget_s=None):
+    """Staged proactive-recall gate. Returns a <fable-scout> teaser or ''.
+
+    budget_s is a WALL-CLOCK deadline. The searches below are the slow part
+    (FTS + vector over the whole corpus) and they stretch without limit when
+    the machine is busy - which is precisely when the user least wants to wait.
+    A deadline the callee ignores is decoration, so it is enforced here with a
+    SQLite progress handler: the query itself is interrupted rather than run to
+    completion and thrown away. Exceeding it yields no teaser, which is
+    invisible; exceeding Claude Code's 30s hook limit yields a stall, which is
+    not."""
+    t0 = time.monotonic()
     prompt = (payload.get("prompt") or "").strip()
     if len(prompt) < 12 or _ACK_RE.match(prompt):              # Stage 0
         return _scout_hold(db_path, prompt, "short_or_ack")
@@ -620,6 +748,8 @@ def _scout(db_path, payload):
     if not _project_mature(db_path, project):                  # activation gate
         return _scout_hold(db_path, prompt,
                            "immature_project:%s" % (project or "?"))
+    if budget_s is not None and (time.monotonic() - t0) >= budget_s:
+        return _scout_hold(db_path, prompt, "budget_spent_before_search")
     try:
         from fable.recall import scout_search, scout_vector_search, resume
         if entities:                                           # Stage 2 retrieve
@@ -648,18 +778,38 @@ def _scout(db_path, payload):
                 if not any(e in blob for e in entities):
                     continue
                 cur = best.get(h["prompt_id"])
-                if not cur or (h.get("score_pct") or 0) > (cur.get("score_pct") or 0):
+                if not cur:
                     best[h["prompt_id"]] = h
+                else:
+                    # AGREEMENT: the vector scout AND bm25 independently surfaced
+                    # this thread — the strongest signal either can give. The old
+                    # plain max() kept one score and dropped the other retriever
+                    # entirely, so a double-confirmed hit ranked no higher than a
+                    # single-signal one. Keep the stronger record, carry the
+                    # lexical snippet across (vector hits have none, and the
+                    # teaser reads far better with the matched passage), and lift
+                    # confidence — capped at 100.
+                    hi, lo = ((h, cur) if (h.get("score_pct") or 0) >=
+                              (cur.get("score_pct") or 0) else (cur, h))
+                    merged = dict(hi)
+                    merged["snippet"] = hi.get("snippet") or lo.get("snippet")
+                    merged["score_pct"] = min(
+                        100, (hi.get("score_pct") or 0) + _SCOUT_AGREE_BONUS)
+                    merged["agreement"] = True
+                    best[h["prompt_id"]] = merged
             if not best:
                 raw = [(h.get("score_pct") or 0) for h in (vec + lex)]
                 return _scout_hold(db_path, prompt,
                                    "below_floor(best=%d/%d,ent=%s)" % (
                                        max(raw) if raw else 0, _SCOUT_FLOOR,
                                        ",".join(entities[:3])))
-            keep = sorted(best.values(), key=lambda h: -(  # soft project boost:
-                (h.get("score_pct") or 0)                  # local outranks a
-                + (15 if project and project.lower() in     # comparable global,
-                   (h.get("project") or "").lower() else 0)))  # not a hard wall
+            keep = sorted(best.values(), key=lambda h: (   # HARD project tier —
+                1 if project and project.lower() in         # consistent with search:
+                (h.get("project") or "").lower() else 0,    # THIS project always
+                h.get("score_pct") or 0), reverse=True)     # ranks above global. But
+            #   global is still RETRIEVED (above), so a cross-project answer is
+            #   never silent — just ranked below this project's, never polluting
+            #   the top slots when local matches exist.
             _log_scout_fire(db_path, payload.get("session_id"), keep[:3], prompt)
             return _scout_teaser(entities, keep[:3])
         cwd = payload.get("cwd") or ""                         # deixis → resume
@@ -674,6 +824,107 @@ def _scout(db_path, payload):
         return ""
 
 
+def _index_new_subagents(db_path, transcript, session):
+    """Index sub-agent transcripts that just finished. Current Claude Code writes
+    each sub-agent as its own file under <session>/subagents/ — separate files
+    the main tail-index never touches. Only NEW files (not already in the index)
+    are scanned, so this stays cheap on the per-turn hook path: one glob + one
+    SELECT, and an index only when a sub-agent actually finished. The caller's
+    fat-sync then vaults them. Best-effort — never raises."""
+    try:
+        import glob as _glob
+        sdir = os.path.join(os.path.dirname(transcript or ""), session,
+                            "subagents")
+        if not os.path.isdir(sdir):
+            return 0
+        disk = set(_glob.glob(os.path.join(sdir, "*.jsonl")))
+        if not disk:
+            return 0
+        from fable import db as _fdb
+        conn = _fdb.connect(db_path)
+        try:
+            known = {r[0] for r in conn.execute(
+                "SELECT path FROM files WHERE path LIKE ?",
+                (sdir + os.sep + "%",))}
+        finally:
+            conn.close()
+        fresh = sorted(disk - known)
+        if not fresh:
+            return 0
+        from fable.indexer import index_vault
+        from fable.extract import fts_extract_fn
+        for f in fresh:
+            index_vault(db_path, [], live_file=f, extract_fn=fts_extract_fn,
+                        session_id=session, rebuild=False)
+        try:
+            from fable import logs
+            logs.log_event(db_path, "sync", "info",
+                           "captured %d new sub-agent transcript(s)" % len(fresh),
+                           session=session)
+        except Exception:
+            pass
+        return len(fresh)
+    except Exception:
+        return 0
+
+
+def _muted(session):
+    """Is fable silenced for this session? See fable/mute.py - mute gates
+    OUTPUT (injection, the protocol/compaction gates, the MCP recall tools) and
+    never INPUT (tail-index, sub-agent capture, fat-sync all continue), so a
+    no-context session is still preserved verbatim. Fails OPEN: a broken mute
+    check must never silence a session that didn't ask for it."""
+    try:
+        from fable import mute
+        return mute.is_muted(session)
+    except Exception:
+        return False
+
+
+# Retrieval subcommands of the fable CLI. Deliberately NOT the whole CLI: a
+# muted session must still be able to run `fable mute`, `fable serve`, `fable
+# index` and the rest, or muting would break the tool that lifts the mute.
+_RECALL_CMDS = ("search", "thread", "block", "recall", "context", "timeline",
+                "decisions", "failures", "similar", "resume", "overview",
+                "tags", "tasks", "files", "history", "diff", "provenance",
+                "blast-radius", "file", "export", "compose", "skills")
+_FABLE_CLI = re.compile(
+    r"(?:^|[|&;`(]|\$\()\s*[\w./-]*\bfable\b[^|&;\n]*?\s(?:%s)\b"
+    % "|".join(_RECALL_CMDS))
+_FABLE_MODULE = re.compile(
+    r"\bfable\b[\s\S]{0,40}?\b(?:%s)\b" % "|".join(_RECALL_CMDS))
+
+
+def _bash_reads_memory(payload):
+    """Would this shell command read fable's memory? Closes the obvious hole:
+    the mute deny matched tool NAMES, so an agent could simply shell out to
+    `fable search`. Covers the CLI's retrieval verbs, `python -m fable ...`,
+    and direct access to the index / vault on disk.
+
+    Honest boundary: this stops the intentional routes, not a determined
+    exfiltration. A muted agent that hand-writes SQL against an arbitrary path,
+    or greps a transcript it already knows the location of, is not stopped here
+    - mute is a discipline boundary, not a sandbox. Read/Grep/Glob are not even
+    routed to this hook (they are absent from the PreToolUse matcher, and adding
+    them would fire the hook on every file read)."""
+    cmd = ((payload.get("tool_input") or {}).get("command") or "")
+    if not cmd:
+        return False
+    low = cmd.lower()
+    if _FABLE_CLI.search(low) or ("-m fable" in low
+                                  and _FABLE_MODULE.search(low)):
+        return True
+    try:                                  # direct reads of the index or vault
+        from fable import paths
+        targets = [paths.default_db(), paths.vault_dir()]
+    except Exception:
+        targets = []
+    for t in targets:
+        if t and t.lower() in low:
+            return True
+    return "/api/search" in low or "/api/thread" in low   # curl at the daemon
+
+
 def run_hook(db_path: str, payload: dict) -> dict:
     transcript = payload.get("transcript_path")
     event = payload.get("hook_event_name", "?")
@@ -681,10 +932,30 @@ def run_hook(db_path: str, payload: dict) -> dict:
 
     if event == "PreToolUse":
         tool = payload.get("tool_name") or ""
+        if _muted(session):
+            # Muted: no compaction gate, no blast radius, no file lessons, no
+            # discipline nudge - and EVERY exposed retrieval surface is refused.
+            # Two of them, because blocking only the MCP tools leaves the shell
+            # wide open: `fable search ...` through Bash returned full results
+            # from a muted session until this was added.
+            # Returning here also means a session muted while its compaction
+            # gate was already armed is released rather than wedged.
+            if tool.startswith("mcp__fable__") or (
+                    tool == "Bash" and _bash_reads_memory(payload)):
+                from fable import mute
+                return {"ok": True, "event": "PreToolUse", "deny": mute.DENY}
+            return {"ok": True, "event": "PreToolUse"}
         # compaction-read gate: a just-compacted session must READ (and attest)
-        # its recovery threads before any edit — DENY until the gate is clear.
-        # Fails open: a gate error must never wedge editing.
-        if (tool in ("Edit", "Write", "MultiEdit")
+        # its recovery threads before it ACTS. FAIL CLOSED — deny EVERY tool
+        # except read-only navigation (Read/Glob/Grep) and the gate's own
+        # clear-tools (mcp__fable__*, i.e. fable_thread/fable_attest). So the
+        # model can read to orient and clear the gate, but cannot edit / write /
+        # bash / git-push / run / spawn subagents until it has. This is what makes
+        # it a gate and not a suggestion. Fails OPEN on any gate error (a broken
+        # gate must never wedge the session).
+        _gate_allow = (tool in ("Read", "Glob", "Grep", "NotebookRead")
+                       or tool.startswith("mcp__fable__"))
+        if (not _gate_allow
                 and os.environ.get("FABLE_COMPACTION_GATE", "on").lower()
                 not in ("off", "0", "false", "no")):
             try:
@@ -693,12 +964,20 @@ def run_hook(db_path: str, payload: dict) -> dict:
                 if pend:
                     return {"ok": True, "event": "PreToolUse",
                             "deny": gate.deny_message(pend)}
-            except Exception:
-                pass
+            except Exception as e:
+                try:                              # a fail-OPEN gate must be seen
+                    from fable import logs
+                    logs.log_event(db_path, "gate", "warn",
+                                   "gate check failed (fail-open)",
+                                   repr(e)[:160], session=session)
+                except Exception:
+                    pass
         # graph: before an Edit/Write, inject the target file's BLAST RADIUS —
         # the past threads + decisions that touched it — so the model doesn't
         # relitigate a settled call or repeat a known trap. Silent when the file
         # has no recorded history (no nagging on greenfield files).
+        block = None
+        lessons = None
         if tool in ("Edit", "Write", "MultiEdit"):
             inp = payload.get("tool_input") or {}
             fp = inp.get("file_path") or inp.get("path") or ""
@@ -706,11 +985,31 @@ def run_hook(db_path: str, payload: dict) -> dict:
                 try:
                     from fable.graph import render_blast_radius
                     block = render_blast_radius(db_path, fp)
-                    if block:
-                        return {"ok": True, "event": "PreToolUse",
-                                "inject": block}
                 except Exception:
-                    pass
+                    block = None
+                # learning loop, activation half: surface the RECURRING traps
+                # this file has cost before (gotchas/lessons that hit >=2 threads),
+                # ranked by recurrence — silent on clean/one-off files so it never
+                # becomes banner-blindness. FABLE_LESSONS=off to disable.
+                if os.environ.get("FABLE_LESSONS", "on").lower() \
+                        not in ("off", "0", "false", "no"):
+                    try:
+                        from fable import rules
+                        lessons = rules.render_file_lessons(db_path, fp) or None
+                    except Exception:
+                        lessons = None
+        # lazy-dev discipline nudge: a signal-gated, once-per-session micro-
+        # reminder when an action trips an over-engineering signal (a dependency
+        # install, a new code file, a large addition). Silent otherwise — that
+        # silence is what stops it becoming banner blindness.
+        nudge = None
+        try:
+            nudge = _discipline_nudge(db_path, session, tool, payload)
+        except Exception:
+            nudge = None
+        inject = "\n\n".join(x for x in (block, lessons, nudge) if x)
+        if inject:
+            return {"ok": True, "event": "PreToolUse", "inject": inject}
         return {"ok": True, "event": "PreToolUse"}
 
     if event == "PostToolUse":
@@ -723,32 +1022,92 @@ def run_hook(db_path: str, payload: dict) -> dict:
         return result
     if event in ("Stop", "SubagentStop"):
         # turn boundary: the assistant (or a subagent) just finished, so the
-        # new turn(s) are settled in the transcript — index the tail now
+        # new turn(s) are settled in the transcript — index the tail now, then
+        # append those just-settled records into the session's full-fat store.
+        # The fat is the durable source of truth: the live .claude file gets
+        # rewritten at compaction, the fat (append-only) does not. Best-effort —
+        # a fat-sync failure must never break capture.
         _tail_index(db_path, transcript)
+        if session and session != "?":
+            # a sub-agent may have just finished — capture its transcript (own
+            # file under <session>/subagents/) so the fat-sync below vaults it.
+            # Always-on: works without `fable serve`/`watch` running.
+            _index_new_subagents(db_path, transcript, session)
+            try:
+                from fable import fat
+                fat.sync_session(db_path, session)
+            except Exception as e:
+                try:                              # durability failure — LOUD
+                    from fable import logs
+                    logs.log_event(db_path, "sync", "error", "fat sync failed",
+                                   repr(e)[:200], session=session)
+                except Exception:
+                    pass
+        if (event == "Stop" and not payload.get("stop_hook_active")
+                and not _muted(session)):   # muted: never BLOCK the turn either
+            try:                          # protocol gate — opt-in, 1× per turn
+                blk = _protocol_gate(db_path, transcript)
+                if blk:
+                    return {"block_stop": blk, "event": event}
+            except Exception:
+                pass
         return {"ok": True, "event": event}
     if event == "UserPromptSubmit":
+        t_start = time.monotonic()
         # the user may have edited tracked files in their IDE while Claude
         # was idle — sweep for silent changes before the next turn begins —
         # and tail-index so the just-submitted prompt enters the Map at once
         payload = dict(payload, tool_name="Bash")
         result = _post_tool(payload)
         _tail_index(db_path, transcript)
+        if _muted(session):
+            return result       # indexed above, but nothing injected back
         parts = []
+        gate = _protocol_gate_notice(db_path)   # prime the gate up-front
+        if gate:
+            parts.append(gate)
         note = _externalize_note(db_path)
         if note:
             parts.append(note)
-        try:                                    # the proactive recall scout
-            teaser = _scout(db_path, payload)
-            if teaser:
-                parts.append(teaser)
-        except Exception as e:
-            _log(db_path, json.dumps({"scout_error": str(e)[:160]}))
+        # WALL-CLOCK BUDGET. Claude Code kills a UserPromptSubmit hook at 30s
+        # and DISCARDS its output, so an unbounded scout costs the user a
+        # 30-second stall and delivers nothing - the worst of both. Nothing in
+        # this file had a deadline; under contention (serve mid-pass at 1.4 GB,
+        # a full test run, an unrelated daemon pegging a core) the scout's FTS
+        # + vector query is exactly what stretches.
+        #
+        # The scout is a NICETY: it surfaces a pointer to past work. Capture is
+        # not, which is why _tail_index runs above this, unbudgeted. So when the
+        # machine is busy the right behaviour is to skip the pointer and let the
+        # turn start, not to hold the user hostage for it.
+        left = _SCOUT_BUDGET_S - (time.monotonic() - t_start)
+        if left <= 0.5:
+            _log(db_path, json.dumps(
+                {"scout_skipped": "budget spent before scout", "left": left}))
+        else:
+            try:
+                teaser = _scout(db_path, payload, budget_s=left)
+                if teaser:
+                    parts.append(teaser)
+            except Exception as e:
+                _log(db_path, json.dumps({"scout_error": str(e)[:160]}))
         if parts:
             result["inject"] = "\n\n".join(parts)
             result["event"] = "UserPromptSubmit"
         return result
 
     if event == "SessionStart":
+        try:                                # type `claude` → bring fable up
+            from fable import proxy as _proxy
+            _proxy.ensure_session()         # idempotent · best-effort · never blocks
+        except Exception:
+            pass
+        if _muted(session):
+            # No facts, no rules, no open tasks, no recall note, no compaction
+            # recovery, and the gate is NOT armed - a muted session starts cold
+            # on purpose. Capture is untouched: the daemon came up above and the
+            # Stop/PreCompact branches still index and vault every turn.
+            return {"ok": True, "event": event, "muted": True}
         # auto-inject remembered facts into the fresh session — and after a
         # compaction, heal the amnesia: re-inject this session's own memory
         from fable.facts import render_facts
@@ -783,8 +1142,13 @@ def run_hook(db_path: str, payload: dict) -> dict:
             try:                            # ARM the hard gate — the soft
                 from fable import gate      # directive above isn't enough; block
                 gate.arm(db_path, session)  # edits until the threads are attested
-            except Exception:
-                pass
+            except Exception as e:
+                try:                        # gate silently not arming = unsafe
+                    from fable import logs
+                    logs.log_event(db_path, "gate", "warn", "gate arm failed",
+                                   repr(e)[:160], session=session)
+                except Exception:
+                    pass
         else:
             parts.append(
                 "📚 fable recall is available (MCP tools fable_search, "
@@ -824,23 +1188,21 @@ def run_hook(db_path: str, payload: dict) -> dict:
     if not transcript or not os.path.exists(transcript):
         return {"ok": False, "reason": "no transcript_path"}
 
-    from fable.discover import project_label
-    from fable.paths import vault_dir
-    from fable.extract import fts_extract_fn
-    from fable.indexer import index_vault
-    from fable.prune import backup as vault_backup
-
-    # project label from the encoded ~/.claude/projects dirname
-    project = project_label(os.path.basename(os.path.dirname(transcript)))
-    backup_dir = Path(vault_dir()) / project
-
-    version, dest = vault_backup(Path(transcript), backup_dir)
-    stats = index_vault(db_path, [str(dest)], live_file=transcript,
-                        extract_fn=fts_extract_fn,
-                        session_id=session, project=project)
-    return {"ok": True, "event": event, "backup": str(dest),
-            "version": version,
-            "records_indexed": stats["records_indexed"]}
+    # PreCompact / SessionEnd: compaction is about to rewrite (and slim) the live
+    # transcript. The append-only full-fat store is the durable backup now — so
+    # instead of sealing yet another overlapping vN-pruned slice (which is what
+    # re-grew the 7.8 GB vault), do a FINAL catch-up: index any un-indexed tail,
+    # then append it into the session's fat. The fat survives compaction; no slice
+    # is written, so the vault stops accumulating generations. Best-effort.
+    _tail_index(db_path, transcript)
+    appended = None
+    if session and session != "?":
+        try:
+            from fable import fat
+            appended = fat.sync_session(db_path, session).get("appended", 0)
+        except Exception:
+            appended = None
+    return {"ok": True, "event": event, "fat_appended": appended}
 
 
 def _compaction_recovery(db_path: str, session_id: str, limit: int = 18) -> str:
@@ -879,9 +1241,92 @@ def _compaction_recovery(db_path: str, session_id: str, limit: int = 18) -> str:
     return "\n".join(L)
 
 
+# ── lazy-dev discipline nudge: a minimalism reminder fired ONLY on a real
+# over-engineering signal (dependency install / new code file / large add), at
+# most once per (session, kind). Silence by default is what keeps it from
+# becoming banner blindness. Disable with FABLE_DISCIPLINE=off. ───────────────
+_DEP_INSTALL = re.compile(
+    r"\b(npm\s+(?:i|install|add)|p?npm\s+add|yarn\s+add|pip3?\s+install|"
+    r"poetry\s+add|cargo\s+add|go\s+get|gem\s+install|bundle\s+add|"
+    r"brew\s+install|apt(?:-get)?\s+install)\b", re.I)
+_CODE_EXT = (".py", ".rs", ".ts", ".tsx", ".js", ".jsx", ".go", ".java",
+             ".c", ".cc", ".cpp", ".h", ".hpp", ".rb", ".php", ".swift",
+             ".kt", ".scala", ".sh", ".lua", ".sql", ".vue", ".svelte")
+_BIG_ADD = 40   # net lines added before the "minimum that works?" nudge fires
+
+
+def _discipline_signal(tool, payload):
+    """(kind, message) when an action trips an over-engineering signal, else
+    None. `kind` is the per-session dedup key."""
+    inp = payload.get("tool_input") or {}
+    if tool == "Bash":
+        m = _DEP_INSTALL.search(inp.get("command") or "")
+        if m:
+            return ("dep", "⚐ adding a dependency (`%s`) — does the stdlib / a "
+                    "native feature / an already-installed dep cover it first? "
+                    "Skip the install if any do." % m.group(0).strip())
+        return None
+    fp = (inp.get("file_path") or inp.get("path") or "")
+    if not fp.lower().endswith(_CODE_EXT):
+        return None
+    base = os.path.basename(fp)
+    if tool == "Write":
+        if not os.path.exists(fp):
+            return ("newfile", "⚐ new file `%s` — does it need to exist (YAGNI), "
+                    "or fold into an existing one? Fewest files possible." % base)
+        body = inp.get("content") or ""
+        if body.count("\n") + 1 > _BIG_ADD:
+            return ("bigadd", "⚐ large write to `%s` (%d lines) — deletion over "
+                    "addition; is this the minimum that works?"
+                    % (base, body.count("\n") + 1))
+        return None
+    if tool in ("Edit", "MultiEdit"):
+        if tool == "MultiEdit":
+            edits = inp.get("edits") or []
+            new = sum((e.get("new_string") or "").count("\n") for e in edits)
+            old = sum((e.get("old_string") or "").count("\n") for e in edits)
+        else:
+            new = (inp.get("new_string") or "").count("\n")
+            old = (inp.get("old_string") or "").count("\n")
+        if new - old > _BIG_ADD:
+            return ("bigadd", "⚐ large addition to `%s` (~%d lines) — deletion over "
+                    "addition; minimum that works?" % (base, new + 1))
+        return None
+    return None
+
+
+def _discipline_nudge(db_path, session, tool, payload):
+    """The nudge, fired at most ONCE per (session, kind) — that ceiling is what
+    stops it becoming banner blindness. FABLE_DISCIPLINE=off disables it."""
+    if os.environ.get("FABLE_DISCIPLINE", "on").lower() in (
+            "off", "0", "false", "no"):
+        return None
+    sig = _discipline_signal(tool, payload)
+    if not sig:
+        return None
+    kind, msg = sig
+    try:
+        from fable import db as fdb
+        conn = fdb.connect(db_path)
+        conn.execute("CREATE TABLE IF NOT EXISTS discipline_fired("
+                     "session_id TEXT, kind TEXT, ts TEXT, "
+                     "PRIMARY KEY(session_id, kind))")
+        cur = conn.execute(
+            "INSERT OR IGNORE INTO discipline_fired(session_id, kind, ts) "
+            "VALUES(?,?,?)", (session, kind, datetime.datetime.now(
+                datetime.timezone.utc).isoformat()))
+        first = cur.rowcount > 0
+        conn.commit()
+        conn.close()
+        return msg if first else None
+    except Exception:
+        return msg   # dedup unavailable → still nudge (fail toward the reminder)
+
+
 def cmd_hook(args) -> int:
     """Read the hook payload from stdin; never exit non-zero on failure
     (a broken hook must not block compaction or session end)."""
+    payload = {}
     try:
         payload = json.loads(sys.stdin.read() or "{}")
         result = run_hook(args.db, payload)
@@ -890,6 +1335,9 @@ def cmd_hook(args) -> int:
                 "hookEventName": "PreToolUse",
                 "permissionDecision": "deny",
                 "permissionDecisionReason": result["deny"]}}))
+        elif result.get("block_stop"):
+            print(json.dumps({"decision": "block",
+                              "reason": result["block_stop"]}))
         elif result.get("inject"):
             print(json.dumps({"hookSpecificOutput": {
                 "hookEventName": result.get("event", "SessionStart"),
@@ -900,6 +1348,51 @@ def cmd_hook(args) -> int:
                                   payload.get("hook_event_name"),
                                   **{k: v for k, v in result.items()
                                      if k not in ("inject", "deny")}}))
+        _log_hook_event(args.db, payload, result)   # live structured log feed
     except Exception:
-        _log(args.db, "hook error:\n" + traceback.format_exc())
+        tb = traceback.format_exc()
+        _log(args.db, "hook error:\n" + tb)
+        try:
+            from fable import logs
+            logs.log_event(args.db, "hook", "error", "hook crashed", tb[-1600:],
+                           session=payload.get("session_id"))
+        except Exception:
+            pass
     return 0
+
+
+def _log_hook_event(db_path, payload, result):
+    """One live-log line per MEANINGFUL hook fire — a deny, an injected block, or
+    a lifecycle event (Stop/PreCompact/SessionStart). Deliberately NOT the no-op
+    PreToolUse/PostToolUse fires (they happen on every tool call and would flood
+    the write lock). Fire-and-forget; never raises."""
+    try:
+        from fable import logs
+        ev = payload.get("hook_event_name") or "hook"
+        sid = payload.get("session_id")
+        cwd = payload.get("cwd") or ""
+        proj = os.path.basename(cwd.rstrip("/")) if cwd else None
+        if result.get("deny"):
+            logs.log_event(db_path, "hook", "warn", ev,
+                           "DENY: " + str(result["deny"])[:90], session=sid,
+                           project=proj)
+        elif result.get("inject"):
+            tool = (payload.get("tool_name") or "").strip()
+            logs.log_event(db_path, "hook", "info", ev,
+                           "injected context" + (" · " + tool if tool else ""),
+                           session=sid, project=proj)
+        elif ev in ("Stop", "SubagentStop", "PreCompact", "SessionStart"):
+            extra = {k: result[k] for k in ("fat_appended", "appended", "skipped")
+                     if result.get(k) is not None}
+            logs.log_event(db_path, "hook", "info", ev,
+                           json.dumps(extra) if extra else "", session=sid,
+                           project=proj)
+        else:
+            # every other fire (the per-tool PreToolUse/PostToolUse) at debug —
+            # the continuous "each call" stream; filterable so it never buries
+            # the meaningful info/warn/error lines.
+            logs.log_event(db_path, "hook", "debug", ev,
+                           (payload.get("tool_name") or "").strip(), session=sid,
+                           project=proj)
+    except Exception:
+        pass

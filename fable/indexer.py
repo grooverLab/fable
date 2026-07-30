@@ -19,6 +19,7 @@ from typing import Iterable, Optional, Set
 
 from fable import db as fdb
 from fable.jsonl import iter_records, read_span
+from fable.recall import CHARS_PER_TOKEN
 
 _GEN_RE = re.compile(r"v(\d+)-")
 
@@ -297,33 +298,44 @@ def resolve_thread_membership(conn):
     return len(updates)
 
 
+# est_tokens is the same chars-per-token heuristic recall.CHARS_PER_TOKEN
+# defines; interpolated (never a bound parameter) because it is a divisor, and
+# it is a module-level int so there is nothing user-supplied to inject.
+_THREAD_AGG_ALL = """
+    INSERT INTO threads(prompt_id, first_ts, last_ts, turn_count,
+                        text_bytes, est_tokens, first_uuid, leaf_uuid,
+                        session_id, sidechain_turns, models)
+    SELECT prompt_id, MIN(ts), MAX(ts), COUNT(*),
+           SUM(text_bytes), SUM(text_bytes) / %d,
+           (SELECT uuid FROM records r2 WHERE r2.prompt_id = r.prompt_id
+            ORDER BY r2.ts_epoch ASC, r2.lineno ASC LIMIT 1),
+           (SELECT uuid FROM records r3 WHERE r3.prompt_id = r.prompt_id
+            ORDER BY r3.ts_epoch DESC, r3.lineno DESC LIMIT 1),
+           MAX(session_id),
+           SUM(is_sidechain),
+           (SELECT GROUP_CONCAT(DISTINCT model) FROM records r4
+            WHERE r4.prompt_id = r.prompt_id AND r4.model IS NOT NULL)
+    FROM records r
+    WHERE prompt_id IS NOT NULL
+    GROUP BY prompt_id
+""" % CHARS_PER_TOKEN
+
+
 def rebuild_threads(conn):
     resolve_thread_membership(conn)
     conn.execute("DELETE FROM threads")
-    conn.execute("""
-        INSERT INTO threads(prompt_id, first_ts, last_ts, turn_count,
-                            text_bytes, est_tokens, first_uuid, leaf_uuid,
-                            session_id, sidechain_turns, models)
-        SELECT prompt_id, MIN(ts), MAX(ts), COUNT(*),
-               SUM(text_bytes), SUM(text_bytes) / 4,
-               (SELECT uuid FROM records r2 WHERE r2.prompt_id = r.prompt_id
-                ORDER BY r2.ts_epoch ASC, r2.lineno ASC LIMIT 1),
-               (SELECT uuid FROM records r3 WHERE r3.prompt_id = r.prompt_id
-                ORDER BY r3.ts_epoch DESC, r3.lineno DESC LIMIT 1),
-               MAX(session_id),
-               SUM(is_sidechain),
-               (SELECT GROUP_CONCAT(DISTINCT model) FROM records r4
-                WHERE r4.prompt_id = r.prompt_id AND r4.model IS NOT NULL)
-        FROM records r
-        WHERE prompt_id IS NOT NULL
-        GROUP BY prompt_id
-    """)
+    conn.execute(_THREAD_AGG_ALL)
 
 
 def reconcile(conn):
-    """Safety net: no FTS row or citation may outlive its record."""
-    conn.execute("DELETE FROM fts WHERE uuid NOT IN "
-                 "(SELECT uuid FROM records)")
+    """Safety net: no FTS row or citation may outlive its source. Card-kind FTS
+    rows use synthetic uuids (card:<pid>) keyed to the CARDS table, not records —
+    so they must be excluded from the record-based sweep (else every index pass
+    wipes the entire card FTS index) and pruned only when their card is gone."""
+    conn.execute("DELETE FROM fts WHERE kind != 'card' "
+                 "AND uuid NOT IN (SELECT uuid FROM records)")
+    conn.execute("DELETE FROM fts WHERE kind = 'card' "
+                 "AND prompt_id NOT IN (SELECT prompt_id FROM cards)")
     conn.execute("DELETE FROM citations WHERE from_uuid NOT IN "
                  "(SELECT uuid FROM records)")
 
@@ -334,8 +346,18 @@ def index_vault(db_path: str,
                 extract_fn=None,
                 session_id: Optional[str] = None,
                 project: Optional[str] = None,
-                rebuild: bool = True) -> dict:
-    """Index immutable vault generations plus an optional live transcript."""
+                rebuild: bool = True,
+                reconcile_after: bool = True) -> dict:
+    """Index immutable vault generations plus an optional live transcript.
+
+    reconcile_after=False skips the orphan sweep for THIS call, for callers that
+    run many index passes in a row and sweep once at the end. reconcile() is a
+    whole-index anti-join (three DELETE ... NOT IN over fts/citations); measured
+    on a 1.6 GB index it costs 2.07s of a 2.08s call that scans nothing. A
+    discover pass makes 1,862 such calls, so sweeping per file spent ~41 minutes
+    re-cleaning an already-clean index. The sweep is idempotent and delete-only,
+    so N sweeps and one final sweep leave the same rows behind.
+    DEFAULT STAYS True: every other caller keeps today's behaviour."""
     stats = {"records_seen": 0, "records_indexed": 0, "skipped_no_uuid": 0,
              "parse_errors": 0, "files_scanned": 0, "files_cached": 0,
              "files_forgotten": 0, "records_repointed": 0,
@@ -375,7 +397,8 @@ def index_vault(db_path: str,
             conn.execute(
                 "INSERT OR IGNORE INTO meta(key, value) "
                 "VALUES('session_id', ?)", (stats["session_id"],))
-        reconcile(conn)
+        if reconcile_after:
+            reconcile(conn)
         conn.commit()
     finally:
         conn.close()
@@ -482,7 +505,7 @@ _THREAD_AGG = """
                         text_bytes, est_tokens, first_uuid, leaf_uuid,
                         session_id, sidechain_turns, models)
     SELECT prompt_id, MIN(ts), MAX(ts), COUNT(*),
-           SUM(text_bytes), SUM(text_bytes) / 4,
+           SUM(text_bytes), SUM(text_bytes) / %d,
            (SELECT uuid FROM records r2 WHERE r2.prompt_id = r.prompt_id
             ORDER BY r2.ts_epoch ASC, r2.lineno ASC LIMIT 1),
            (SELECT uuid FROM records r3 WHERE r3.prompt_id = r.prompt_id
@@ -491,7 +514,7 @@ _THREAD_AGG = """
            (SELECT GROUP_CONCAT(DISTINCT model) FROM records r4
             WHERE r4.prompt_id = r.prompt_id AND r4.model IS NOT NULL)
     FROM records r WHERE prompt_id = ? GROUP BY prompt_id
-"""
+""" % CHARS_PER_TOKEN
 
 
 def _refresh_threads(conn, prompt_ids):

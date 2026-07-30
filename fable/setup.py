@@ -16,8 +16,7 @@ from fable import paths
 
 
 def _settings_path():
-    cfg = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude")
-    return os.path.join(cfg, "settings.json")
+    return paths.claude_settings_path()
 
 
 def repair_hooks() -> dict:
@@ -111,7 +110,14 @@ HOOK_EVENTS = {
     "Stop": {},
     "SubagentStop": {},
     "PreCompact": {"timeout": 120},
-    "PreToolUse": {"matcher": "Edit|Write|MultiEdit", "timeout": 20},
+    # mcp__fable__.* is REQUIRED, not cosmetic: without it Claude Code never
+    # fires PreToolUse for fable's own MCP tools, so the mute deny in
+    # hook.run_hook is unreachable and a muted session can still call
+    # fable_search. Measured live before this was added: the session marker was
+    # on disk, injection was silent, and fable_search returned full results.
+    "PreToolUse": {"matcher": "Bash|Edit|Write|MultiEdit|NotebookEdit|Task"
+                              "|WebFetch|WebSearch|mcp__fable__.*",
+                   "timeout": 20},
     "PostToolUse": {"matcher": "Bash|Edit|Write|MultiEdit|NotebookEdit|Read"
                                "|TaskCreate|TaskUpdate"},
 }
@@ -129,11 +135,24 @@ def install_hooks(command="fable hook") -> dict:
         data = {}
     hooks = data.setdefault("hooks", {})
     installed = 0
+    repaired = 0
     for event, opts in HOOK_EVENTS.items():
         groups = hooks.setdefault(event, [])
-        if any("fable" in hk.get("command", "")
-               for g in groups for hk in g.get("hooks", [])):
-            continue  # already wired
+        ours = [g for g in groups
+                if any("fable" in hk.get("command", "")
+                       for hk in g.get("hooks", []))]
+        if ours:
+            # Already wired, but an EXISTING install keeps whatever matcher it
+            # was created with. That is how the mute hole survived: the deny
+            # branch shipped while every installed settings.json still had the
+            # old matcher, so the hook was never invoked for mcp__fable__*.
+            # The matcher on OUR group is ours to own, so bring it up to date.
+            want = opts.get("matcher")
+            for g in ours:
+                if want and g.get("matcher") != want:
+                    g["matcher"] = want
+                    repaired += 1
+            continue
         entry = {"type": "command", "command": command}
         if opts.get("timeout"):
             entry["timeout"] = opts["timeout"]
@@ -142,14 +161,14 @@ def install_hooks(command="fable hook") -> dict:
             group["matcher"] = opts["matcher"]
         groups.append(group)
         installed += 1
-    if installed:
+    if installed or repaired:
         if os.path.exists(path):
             shutil.copy2(path, path + ".bak-fable")
         tmp = path + ".tmp"
         with open(tmp, "w") as f:
             json.dump(data, f, indent=2)
         os.replace(tmp, path)
-    return {"installed": installed, "settings": path}
+    return {"installed": installed, "repaired": repaired, "settings": path}
 
 
 def register_mcp() -> str:
@@ -172,6 +191,58 @@ def register_mcp() -> str:
         return "skipped (%s)" % str(e)[:60]
 
 
+def uninstall_hooks() -> dict:
+    """Reverse install_hooks: drop any hook group whose command mentions fable and
+    prune events left empty. Best-effort, never raises."""
+    path = _settings_path()
+    try:
+        with open(path) as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return {"removed": 0, "settings": path}
+    hooks = data.get("hooks") or {}
+    removed = 0
+    for event in list(hooks.keys()):
+        kept = []
+        for g in hooks[event]:
+            if any("fable" in hk.get("command", "") for hk in g.get("hooks", [])):
+                removed += 1
+            else:
+                kept.append(g)
+        if kept:
+            hooks[event] = kept
+        else:
+            del hooks[event]
+    if not hooks:
+        data.pop("hooks", None)
+    if removed:
+        if os.path.exists(path):
+            shutil.copy2(path, path + ".bak-fable")
+        tmp = path + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(data, f, indent=2)
+        os.replace(tmp, path)
+    return {"removed": removed, "settings": path}
+
+
+def unregister_mcp() -> str:
+    """Remove the fable MCP server from Claude Code (user scope). Best-effort."""
+    import subprocess
+    try:
+        r = subprocess.run(["claude", "mcp", "remove", "--scope", "user", "fable"],
+                           capture_output=True, text=True, timeout=30)
+        if r.returncode == 0:
+            return "removed (user scope)"
+        msg = ((r.stderr or "") + (r.stdout or "")).strip().lower()
+        if "not found" in msg or "no mcp" in msg or "does not" in msg:
+            return "not registered"
+        return "run manually: claude mcp remove fable"
+    except FileNotFoundError:
+        return "claude CLI not found — run: claude mcp remove fable"
+    except Exception as e:  # pragma: no cover
+        return "skipped (%s)" % str(e)[:60]
+
+
 def cmd_install(args) -> int:
     """One-command onboarding: ~/.fable home + MCP registration + Claude Code
     hooks + an initial transcript scan."""
@@ -185,6 +256,15 @@ def cmd_install(args) -> int:
     print("  mcp     ", register_mcp())
     hk = install_hooks(command=args.hook_command)
     print("  hooks   ", "%d newly wired -> %s" % (hk["installed"], hk["settings"]))
+    try:                                   # auto-wire the status line, additively
+        from fable import statusline
+        sl = statusline.install()
+        where = ("appended to %s" % sl["script"]) if sl.get("mode") == "script-append" \
+            else "wired settings.json statusLine"
+        print("  status  ", "fable/proxy/dashboard segment — " + where)
+    except Exception as e:
+        print("  status   skipped (%s) — run `fable statusline install` later"
+              % str(e)[:60])
     if not args.no_index:
         print("  index    scanning Claude Code transcripts "
               "(first run can take a minute)…")
@@ -195,4 +275,39 @@ def cmd_install(args) -> int:
             print("  index    skipped (%s) — run `fable discover` later"
                   % str(e)[:80])
     print("\n✅ fable is set up. Launch the dashboard:  fable serve")
+    return 0
+
+
+def cmd_uninstall(args) -> int:
+    """Remove fable's Claude Code footprint, restoring the ORIGINAL state: proxy
+    off (settings.json env restored), status line, hooks, and the MCP server. The
+    ~/.fable data home is KEPT unless --purge is given."""
+    import shutil as _sh
+    print("⊹ fable uninstall")
+    try:                                   # 1. proxy OFF first — restores the
+        from fable import proxy            #    settings.json base URL + stops daemon
+        proxy.apply(False)
+        print("  proxy    off — settings.json base URL restored, daemon stopped")
+    except Exception as e:
+        print("  proxy    skipped (%s)" % str(e)[:60])
+    try:                                   # 2. status line — strip block / restore
+        from fable import statusline
+        r = statusline.uninstall()
+        print("  status   removed (%s)" % r.get("mode", "—"))
+    except Exception as e:
+        print("  status   skipped (%s)" % str(e)[:60])
+    uh = uninstall_hooks()                  # 3. hooks
+    print("  hooks    %d removed -> %s" % (uh["removed"], uh["settings"]))
+    print("  mcp     ", unregister_mcp())   # 4. MCP server
+    if getattr(args, "purge", False):       # 5. data home (opt-in)
+        home = paths.home()
+        try:
+            _sh.rmtree(home)
+            print("  data     PURGED %s" % home)
+        except Exception as e:
+            print("  data     purge failed (%s)" % str(e)[:60])
+    else:
+        print("  data     kept at %s (use --purge to delete the index + vault)"
+              % paths.home())
+    print("\n✅ fable removed. Claude Code settings.json is back to original.")
     return 0

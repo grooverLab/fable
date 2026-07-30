@@ -108,6 +108,13 @@ savings, and the original sealed in the vault first.
 conversation — generation by generation, byte by byte. Nobody else can
 even show you what was lost.
 
+🔇 **Run cold.** Mute recall for a session or a fleet of sub-agents and they
+work with no prior context at all - no injected memory, no recall tools - while
+capture keeps running, so the muted work is still recorded verbatim and
+searchable the moment you lift it. The point is an unbiased second opinion:
+an audit that cannot be anchored to yesterday's conclusion.
+(`fable mute on` · `FABLE_MUTE=1 claude` · a toggle in Settings)
+
 ## How it works (the short version)
 
 fable indexes your transcripts into a local SQLite archive: an immutable

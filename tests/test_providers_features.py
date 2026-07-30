@@ -160,7 +160,7 @@ class TestFacts(FeatureBase):
             "cwd": "/Users/x/myproj"})
         self.assertIn("make lint", result["inject"])
 
-    def test_compaction_recovery_injects_session_cards(self):
+    def test_compaction_recovery_lists_session_threads(self):
         from fable.cards import parse_card, store_card
         from fable.hook import run_hook
         conn = fdb.connect(self.dbpath)
@@ -175,9 +175,11 @@ class TestFacts(FeatureBase):
             "hook_event_name": "SessionStart",
             "source": "compact",
             "session_id": "test-session"})
+        # recovery points the model at the VERBATIM threads (read in full),
+        # using the card title as the label — NOT the lossy decisions inline
         self.assertIn("compaction-recovery", result["inject"])
         self.assertIn("Choose jwt rotation", result["inject"])
-        self.assertIn("chose jwt rotation over sessions", result["inject"])
+        self.assertIn('fable_thread("p1")', result["inject"])
         # non-compact start does NOT inject session recovery
         plain = run_hook(self.dbpath, {
             "hook_event_name": "SessionStart",

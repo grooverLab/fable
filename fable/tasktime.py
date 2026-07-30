@@ -28,19 +28,43 @@ _SUBMARKERS = ("pyproject.toml", "package.json", "Cargo.toml", "go.mod",
 _RESULT_RE = re.compile(r'Task #(\d+) (?:created|updated)[^:]*:\s*(.*)', re.S)
 
 
-@functools.lru_cache(maxsize=4096)
+@functools.lru_cache(maxsize=32768)
+def _dir_entries(d):
+    """os.listdir as a memoised set. The walk above visits every ANCESTOR of
+    every path, so the same directories are listed over and over: 52,330 listdir
+    calls survived memoising _root_of_dir alone, because two sibling paths share
+    a parent chain the result-cache cannot collapse. Caching the listing itself
+    is a pure I/O memo - the walk logic is untouched, so the answer cannot
+    change. Same process-lifetime staleness trade as _root_of_dir."""
+    try:
+        return frozenset(os.listdir(d))
+    except OSError:
+        return frozenset()
+
+
+@functools.lru_cache(maxsize=32768)
 def _root_of_dir(d):
     """Project name for a directory: the .git repo root if any (walking up —
     .git only sits at repo roots, so it beats an inner package.json/src), else
-    the outermost dir carrying a build marker, else the dir's own name."""
+    the outermost dir carrying a build marker, else the dir's own name.
+
+    This was ALREADY memoised - at maxsize=4096, which was the bug. work_projects()
+    calls it once per file-path term in the whole index: measured 149,603 calls
+    over 18,236 DISTINCT directories. A 4,096-entry cache against an 18k working
+    set thrashes, so most calls missed and re-walked up to 14 levels with an
+    os.listdir each - 23,521 listdir calls and ~1.3s inside one /api/projects
+    request, the slowest endpoint on the Overview page. Sized to the working set,
+    it stops evicting entries it is about to need again.
+
+    The cache lives for the process. A directory that GAINS a .git or a build
+    marker afterwards keeps its previous label until restart; the answer is a
+    display bucket, not a correctness boundary, so that trade is deliberate.
+    """
     outer, cur = None, d
     for _ in range(14):
         if not cur or cur == "/":
             break
-        try:
-            entries = set(os.listdir(cur))
-        except OSError:
-            entries = set()
+        entries = _dir_entries(cur)
         if ".git" in entries:
             return os.path.basename(cur)
         if entries & set(_SUBMARKERS):
@@ -74,12 +98,33 @@ def _session_of(path, sid):
     return m.group(0) if m else None
 
 
+_WP_CACHE = {}          # db_path -> (terms_max_rowid, result)
+
+
 def work_projects(db_path, conn=None):
     """session_id -> dominant work-project (project-marker root of edited files,
-    weighted by edit volume). Sessions that edited no files are absent."""
+    weighted by edit volume). Sessions that edited no files are absent.
+
+    MEMOISED ON A FRESHNESS KEY, not a timer. This scans every file-path term in
+    the index - measured 149,603 rows - and is ~78% of the cost of /api/projects,
+    the slowest endpoint on the Overview page, which recomputes every 20s.
+
+    The key is MAX(rowid) of `terms`, which is an O(1) index lookup. terms is
+    append-mostly and index_terms() rewrites it wholesale, so a changed table
+    moves the max rowid and the cache misses. A time-based TTL was rejected: it
+    would either serve stale project buckets after a real reindex, or expire
+    while nothing had changed, which is the behaviour being fixed."""
     own = conn is None
     conn = conn or fdb.connect(db_path)
     try:
+        try:
+            key = conn.execute("SELECT MAX(rowid) FROM terms").fetchone()[0]
+        except Exception:
+            key = None
+        if key is not None:
+            hit = _WP_CACHE.get(db_path)
+            if hit and hit[0] == key:
+                return hit[1]
         roots = defaultdict(lambda: defaultdict(int))
         for sid, term, cnt in conn.execute(
                 """SELECT th.session_id, t.term, COALESCE(t.count, 1)
@@ -88,10 +133,30 @@ def work_projects(db_path, conn=None):
             proj = _project_root(term)
             if proj:
                 roots[sid][proj] += cnt
-        return {sid: max(c, key=c.get) for sid, c in roots.items()}
+        out = {sid: max(c, key=c.get) for sid, c in roots.items()}
+        if key is not None:
+            _WP_CACHE.clear()          # one db in practice; bound growth anyway
+            _WP_CACHE[db_path] = (key, out)
+        return out
     finally:
         if own:
             conn.close()
+
+
+GENERIC_ROOTS = {".claude", "01_algos", "src", "examples", "build", "dist",
+                 "node_modules", "lib", "tests", "test", "tmp", "ckg"}
+
+
+def resolve_project(wp_value, cwd_label):
+    """Clean a work_projects() value: keep it unless it is a generic path-root
+    (parent/build/subdir that is not a real project), else fall back to the cwd
+    label. Shared by the tasktime ledger AND serve.api_projects so the Tasks and
+    Overview pages bucket projects identically — one source of truth for the noise
+    filter. work_projects() itself stays raw; its other callers (recall, graph,
+    rules) bucket internally and are unaffected."""
+    if wp_value and wp_value.lower() not in GENERIC_ROOTS:
+        return wp_value
+    return cwd_label or "unknown"
 
 
 def _blocks(rec):
@@ -142,7 +207,7 @@ def scan_sources(db_path, conn=None):
                 for b in _blocks(r):
                     if isinstance(b, dict) and b.get("type") == "tool_result":
                         results[b.get("tool_use_id")] = _result_text(b)
-            wpp, cwdp = wp.get(sid) or cwd.get(sid), cwd.get(sid)
+            wpp, cwdp = resolve_project(wp.get(sid), cwd.get(sid)), cwd.get(sid)
             for r in recs:
                 ts = r.get("timestamp", "")
                 for b in _blocks(r):
@@ -524,7 +589,7 @@ def extract_card_items(db_path, conn=None):
                 except (ValueError, TypeError):
                     continue
                 sid = pid_sess.get(pid)
-                proj = wp.get(sid) or cwd.get(sid)
+                proj = resolve_project(wp.get(sid), cwd.get(sid))
                 for text in lst:
                     text = _clean_subject(text)
                     if not (4 <= len(text) <= 200):

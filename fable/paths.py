@@ -29,6 +29,16 @@ def config_path():
     return os.path.join(home(), "config.json")
 
 
+def claude_settings_path():
+    """Claude Code's settings.json — the file fable wires hooks / statusLine / the
+    proxy base URL into. Honors FABLE_CLAUDE_SETTINGS (test override), then
+    CLAUDE_CONFIG_DIR (Claude Code's own), else ~/.claude. ONE source so setup,
+    proxy, and statusline always act on the same file."""
+    return (os.environ.get("FABLE_CLAUDE_SETTINGS")
+            or os.path.join(os.environ.get("CLAUDE_CONFIG_DIR")
+                            or os.path.expanduser("~/.claude"), "settings.json"))
+
+
 def load_config():
     try:
         with open(config_path()) as f:

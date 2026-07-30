@@ -21,3 +21,12 @@ build/
 
 # V.A.U.L.T. UI-rebuild — local only, never pushed (dev or public)
 UI-rebuild/
+
+# uv virtual environment — machine-specific, hundreds of MB, never pushed
+.venv/
+
+# launcher rollback backups (bin/fable.bak from the venv re-home)
+*.bak
+
+# node deps — never part of fable (a stray node_modules/.bin/fable slipped in)
+node_modules/

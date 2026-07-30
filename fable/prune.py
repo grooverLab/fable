@@ -19,6 +19,7 @@ from pathlib import Path
 
 from fable.extract import replace_historical
 from fable.jsonl import iter_records
+from fable.recall import CHARS_PER_TOKEN
 
 DROP_TYPES = {"progress", "queue-operation",
               "last-prompt", "ai-title"}
@@ -441,9 +442,9 @@ def preview(live_path: str) -> dict:
                                 + out["tool_use_result_field_bytes"])
     out["est_savings_with_images_bytes"] = (out["est_savings_bytes"]
                                             + out["image_bytes"])
-    out["est_tokens_saved"] = out["est_savings_bytes"] // 4
+    out["est_tokens_saved"] = out["est_savings_bytes"] // CHARS_PER_TOKEN
     out["est_tokens_saved_with_images"] = (
-        out["est_savings_with_images_bytes"] // 4)
+        out["est_savings_with_images_bytes"] // CHARS_PER_TOKEN)
     return out
 
 
@@ -452,10 +453,12 @@ def preview(live_path: str) -> dict:
 def prune_file(input_path, mode, backup_dir=None, output=None, replace=False,
                dry_run=False, strip_images=False, db_path=None, force=False):
     """Transactional prune protocol (for --replace):
-    snapshot -> backup (mandatory) -> index the backup -> gate against
-    immutable copies -> atomic rewrite preserving any post-snapshot tail.
-    A crash at any point leaves the live file either untouched or fully
-    replaced, and the full-fidelity history always exists in the vault.
+    snapshot -> sync the immutable full-fat vault to parity with the live file
+    -> gate (every evicted record must have a full-fidelity fat copy) -> atomic
+    rewrite preserving any post-snapshot tail. The fat IS the backup, so no
+    per-prune v0/vN slice is sealed. A crash leaves the live file either
+    untouched or fully replaced, and full-fidelity history always lives in the
+    fat vault.
     """
     input_path = Path(input_path)
     if not input_path.exists():
@@ -469,23 +472,33 @@ def prune_file(input_path, mode, backup_dir=None, output=None, replace=False,
         generate_handoff(data, out)
         return {"mode": mode, "output": str(out)}
 
-    if replace and not backup_dir and not force:
+    if replace and not db_path and not force:
         raise PruneGateError(
-            "--replace without --backup-dir would leave no recoverable copy "
-            "of the evicted content. Add --backup-dir (or --force if you "
-            "truly want this).")
+            "--replace evicts content; the immutable full-fat vault (--db) is "
+            "the recoverable backup. Without an index fable cannot prove the "
+            "history is preserved. Add --db (or --force to override).")
 
-    version, backup_path = None, None
-    if backup_dir and not dry_run:
-        version, backup_path = backup(input_path, Path(backup_dir))
-
+    # Durability is the immutable full-fat vault — one append-only file per
+    # session — NOT a per-prune slice. Before evicting, catch the fat up to
+    # byte parity with the live file, then gate against it. No v0/vN seal.
+    # (backup_dir is still accepted for back-compat but is no longer written.)
+    fat_synced = None
     if replace and not dry_run:
-        # make the just-written backup the gate's immutable evidence
-        if db_path and backup_path:
+        if db_path:
+            from fable import fat as _fat
             from fable.extract import fts_extract_fn
             from fable.indexer import index_vault
-            index_vault(db_path, [str(backup_path)],
+            sid = input_path.stem
+            # 1. fold the live file's newest turns into the index (the tail the
+            #    Stop hook may not have synced yet) so parity can be complete.
+            #    session_id is derived from the records (matches serve's
+            #    post-prune reindex); for a real session stem == sessionId.
+            index_vault(db_path, [], live_file=str(input_path),
                         extract_fn=fts_extract_fn, rebuild=False)
+            # 2. append everything new to the immutable fat — the backup itself
+            fat_synced = _fat.sync_session(db_path, sid)
+        # 3. parity gate — refuse to slim unless every evicted record already
+        #    has an immutable, full-fidelity copy in the fat vault
         check_evict_gate(input_path, db_path, force=force)
 
     messages, noise_dropped = drop_noise(data["messages"])
@@ -504,7 +517,7 @@ def prune_file(input_path, mode, backup_dir=None, output=None, replace=False,
     out_messages = meta_entries + messages
 
     report = validate(out_messages)
-    report.update({"mode": mode, "backup_version": version,
+    report.update({"mode": mode, "fat_synced": fat_synced,
                    "noise_dropped": noise_dropped, "reparented": reparented,
                    "messages": len(out_messages),
                    "citations": sorted(set(citations)),
@@ -527,12 +540,21 @@ def prune_file(input_path, mode, backup_dir=None, output=None, replace=False,
         report["chars"] = _atomic_write(out_messages, final, input_path,
                                         snapshot_size)
         report["output"] = str(final)
-        if version is not None:
-            report["backup"] = str(backup_path)
+        if fat_synced and fat_synced.get("path"):
+            report["backup"] = fat_synced["path"]
     if db_path and not dry_run:
         from fable.db import log_op
         log_op(db_path, "prune", file=str(input_path), mode=mode,
                replace=replace, chars=report.get("chars"))
+        # SHA-256 trust receipt. Only surgery.py was recording one, so a prune
+        # left no audit trail and no entry for the drift-gated undo - despite
+        # api_receipts documenting itself as covering "surgery/prune". Recorded
+        # only when the file was actually rewritten (replace, not dry_run).
+        # record() is best-effort and never raises, so it cannot break a prune.
+        if replace:
+            from fable import receipts
+            receipts.record(db_path, "prune", str(input_path),
+                            backup=(fat_synced or {}).get("path"))
     return report
 
 

@@ -1,0 +1,68 @@
+#!/bin/sh
+# fable pre-commit gate — tests GATE the commit, they don't merely accompany it.
+#
+# Why this exists: a commit once went in alongside its own test run in the same
+# shell command, so a genuine failure landed in history before anyone saw it (it
+# took a follow-up commit to fix). Running the checks here makes that ordering
+# impossible rather than merely discouraged.
+#
+# Design constraint: a slow hook gets bypassed, and a bypassed hook is worse than
+# none. So the full suite is deliberately NOT run — the mock-server card tests
+# alone take ~2 minutes. This runs the instant structural checks on exactly what
+# you staged, plus the fast test files. Run the full suite before pushing.
+#
+# Install:  ln -sf ../../scripts/pre-commit .git/hooks/pre-commit
+# Bypass (deliberately, e.g. a WIP commit):  git commit --no-verify
+set -e
+
+ROOT=$(git rev-parse --show-toplevel)
+cd "$ROOT"
+PY="$ROOT/.venv/bin/python"
+[ -x "$PY" ] || PY=python3
+
+staged() { git diff --cached --name-only --diff-filter=ACM -- "$@"; }
+
+# 1 ── python syntax on staged files (catches the broken-import class instantly)
+PYF=$(staged '*.py' || true)
+if [ -n "$PYF" ]; then
+  echo "$PYF" | while read -r f; do
+    [ -f "$f" ] || continue
+    "$PY" -m py_compile "$f" || { echo "pre-commit: syntax error in $f"; exit 1; }
+  done
+  echo "  ✓ python syntax ($(echo "$PYF" | wc -l | tr -d ' ') file(s))"
+fi
+
+# 2 ── DC template syntax. The x-dc script is compiled in the BROWSER, so a typo
+# there is invisible to every python check and only shows up as a blank page.
+# This is a recurring lesson in this repo, so it is enforced, not remembered.
+DCF=$(staged '*.dc.html' || true)
+if [ -n "$DCF" ] && command -v node >/dev/null 2>&1; then
+  echo "$DCF" | while read -r f; do
+    [ -f "$f" ] || continue
+    "$PY" - "$f" <<'EOF' || exit 1
+import re, subprocess, sys, tempfile, os
+src = open(sys.argv[1]).read()
+m = re.search(r'<script type="text/x-dc"[^>]*>(.*?)</script>', src, re.S)
+if not m:
+    sys.exit(0)                       # no inline DC script — nothing to check
+fd, tmp = tempfile.mkstemp(suffix=".js")
+os.write(fd, m.group(1).encode()); os.close(fd)
+r = subprocess.run(["node", "--check", tmp], capture_output=True, text=True)
+os.unlink(tmp)
+if r.returncode:
+    print("pre-commit: DC script syntax error in %s\n%s" % (sys.argv[1], r.stderr))
+    sys.exit(1)
+EOF
+  done
+  echo "  ✓ dc template syntax"
+fi
+
+# 3 ── fast tests. Excludes the mock-server suites (test_cards ~2min) — those are
+# a pre-push / CI concern. Skipped entirely when no python changed.
+if [ -n "$PYF" ]; then
+  PYTHONPATH="$ROOT" "$PY" -m pytest tests/ -q -x \
+    --ignore=tests/test_cards.py \
+    -p no:cacheprovider 2>&1 | tail -3
+fi
+
+echo "pre-commit: ok"

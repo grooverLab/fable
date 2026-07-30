@@ -19,8 +19,11 @@ class PruneBase(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.mkdtemp()
         self.backups = os.path.join(self.dir, "backups")
+        # isolate the full-fat vault to the tmp dir — never the real ~/.fable
+        os.environ["FABLE_FAT"] = os.path.join(self.dir, "fat")
 
     def tearDown(self):
+        os.environ.pop("FABLE_FAT", None)
         shutil.rmtree(self.dir)
 
     def make_live(self, objs, name="live.jsonl"):
@@ -85,15 +88,13 @@ class TestPruneCore(PruneBase):
         self.assertNotIn("synth", by_uuid)
         self.assertEqual(by_uuid["e"]["parentUuid"], "d")
 
-    def test_backup_v0_created_once(self):
+    def test_output_mode_seals_no_slice(self):
+        # non-replace (output) prunes never evict the live file, so they seal
+        # no v0/vN slice — the fat is the durability layer now
         live = self.make_live(self.corpus())
         out = os.path.join(self.dir, "out.jsonl")
         prune_file(live, "resume", backup_dir=self.backups, output=out)
-        v0 = os.path.join(self.backups, "live", "v0-raw.jsonl")
-        self.assertTrue(os.path.exists(v0))
-        prune_file(live, "resume", backup_dir=self.backups, output=out)
-        files = os.listdir(os.path.join(self.backups, "live"))
-        self.assertIn("v1-pruned.jsonl", files)
+        self.assertFalse(os.path.exists(os.path.join(self.backups, "live")))
 
 
 class TestCompaction(PruneBase):
@@ -170,38 +171,42 @@ class TestEvictGate(PruneBase):
         self.dbpath = os.path.join(self.dir, "fable.db")
         self.objs = [rec("a", "p1", None, "user", "2026-06-01T00:00:01Z",
                          text="indexed content here")]
-        self.live = self.make_live(self.objs)
+        # name the live after the records' sessionId so the fat-sync keys
+        # match (real sessions: <session_id>.jsonl with sessionId == stem)
+        self.live = self.make_live(self.objs, name="test-session.jsonl")
 
-    def test_replace_without_backup_dir_blocked(self):
+    def test_replace_without_db_blocked(self):
+        # the immutable fat vault (--db) is the backup; without it, refuse
         with self.assertRaises(PruneGateError):
-            prune_file(self.live, "resume", replace=True,
-                       db_path=self.dbpath)
+            prune_file(self.live, "resume", backup_dir=self.backups,
+                       replace=True)
 
-    def test_replace_with_backup_and_db_passes_gate(self):
-        # protocol: backup -> index backup -> gate sees the immutable copy
+    def test_replace_with_db_syncs_fat_and_seals_no_slice(self):
+        import glob as _glob
         index_vault(self.dbpath, [], live_file=self.live,
                     extract_fn=fts_extract_fn)
-        prune_file(self.live, "resume", backup_dir=self.backups,
-                   replace=True, db_path=self.dbpath)
+        rep = prune_file(self.live, "resume", replace=True,
+                         db_path=self.dbpath)
+        # the record survives in the now-slim live
         self.assertTrue(any(o.get("uuid") == "a"
                             for o in load_jsonl(self.live)))
+        # the fat is the reported backup, and NO v0/vN slice was sealed
+        self.assertTrue((rep.get("backup") or "").endswith(".jsonl"))
+        self.assertFalse(_glob.glob(os.path.join(
+            self.backups, "**", "v0-raw.jsonl"), recursive=True))
+        self.assertTrue(_glob.glob(os.path.join(
+            os.environ["FABLE_FAT"], "**", "*.jsonl"), recursive=True))
 
     def test_force_overrides_gate(self):
         prune_file(self.live, "resume", replace=True,
                    db_path=self.dbpath, force=True)
-
-    def test_replace_without_db_requires_force(self):
-        with self.assertRaises(PruneGateError):
-            prune_file(self.live, "resume", backup_dir=self.backups,
-                       replace=True)
 
 
 class TestLifecycleFidelity(PruneBase):
     """F1 regression: full fidelity must survive prune -> reindex cycles."""
 
     def test_prune_cycle_preserves_full_fidelity(self):
-        import glob as globmod
-        from fable.recall import get_block
+        from fable.recall import get_block, search
         dbpath = os.path.join(self.dir, "fable.db")
         a = rec("a", "p1", None, "user", "2026-06-01T00:00:01Z", text="go")
         b = rec("b", "p1", "a", "assistant", "2026-06-01T00:00:02Z",
@@ -210,25 +215,20 @@ class TestLifecycleFidelity(PruneBase):
                                                       {"command": "x"}))
         c = rec("c", "p1", "b", "user", "2026-06-01T00:00:03Z")
         c["message"]["content"] = [tool_result_block("t1", "PAYLOAD " * 2000)]
-        live = self.make_live([a, b, c])
+        live = self.make_live([a, b, c], name="test-session.jsonl")
         original_c = load_jsonl(live)[2]
 
         index_vault(dbpath, [], live_file=live, extract_fn=fts_extract_fn)
-        prune_file(live, "resume", backup_dir=self.backups, replace=True,
-                   db_path=dbpath)
-        # the live copy of c is now slim
+        # prune syncs the full records into the immutable fat, then slims live
+        prune_file(live, "resume", replace=True, db_path=dbpath)
         slim_c = next(o for o in load_jsonl(live) if o.get("uuid") == "c")
         self.assertEqual(slim_c["message"]["content"][0]["content"],
                          "[pruned]")
-        # reindex everything (vault + rewritten live)
-        vaults = globmod.glob(os.path.join(self.backups, "*", "*.jsonl"))
-        index_vault(dbpath, vaults, live_file=live,
-                    extract_fn=fts_extract_fn)
-        # recall must return the ORIGINAL full record, not the slim one
+        # re-index the slimmed live (as serve does post-prune); the fat
+        # (generation -1) must still win, so recall returns the FULL record
+        index_vault(dbpath, [], live_file=live, extract_fn=fts_extract_fn)
         recalled = json.loads(get_block(dbpath, "c"))
         self.assertEqual(recalled, original_c)
-        # and search must still find the tool_result content
-        from fable.recall import search
         hits = search(dbpath, "PAYLOAD")
         self.assertEqual(hits[0]["prompt_id"], "p1")
 

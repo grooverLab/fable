@@ -1,0 +1,478 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>fable Recall — memory infrastructure for AI coding agents</title>
+<meta name="description" content="Your AI coding agent already wrote everything down. fable Recall unlocks it: local-first memory infrastructure built on the universal substrate — the transcript.">
+<meta property="og:title" content="fable Recall — memory infrastructure for AI coding agents">
+<meta property="og:description" content="Search every conversation, recall byte-identical context, time-travel any file, compose new sessions from old ones. 100% local. Zero API keys.">
+<meta property="og:image" content="https://grooverlab.github.io/fable/assets/dashboard.png">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+<style>
+:root{
+  --bg:#0F172A; --bg2:#0B1222; --surface:#1E293B; --surface2:#16203A;
+  --border:#2B3A55; --border2:#39496B;
+  --text:#F8FAFC; --muted:#94A3B8; --faint:#64748B;
+  --green:#22C55E; --green-dim:#15803D; --amber:#FFB454;
+  --red:#EF4444;
+  --mono:'JetBrains Mono',ui-monospace,monospace;
+  --sans:'IBM Plex Sans',system-ui,sans-serif;
+  --maxw:1120px; --r:10px;
+}
+*{box-sizing:border-box;margin:0;padding:0}
+html{scroll-behavior:smooth}
+body{background:var(--bg);color:var(--text);font:16px/1.6 var(--sans);-webkit-font-smoothing:antialiased}
+a{color:inherit;text-decoration:none}
+img{max-width:100%;display:block;border-radius:var(--r)}
+.wrap{max-width:var(--maxw);margin:0 auto;padding:0 24px}
+h1,h2,h3{font-family:var(--mono);letter-spacing:-.02em}
+.kicker{font:600 12px var(--mono);letter-spacing:.16em;text-transform:uppercase;color:var(--green)}
+.sub{color:var(--muted);font-size:18px;max-width:640px}
+section{padding:96px 0}
+.btn{display:inline-flex;align-items:center;gap:8px;font:600 14px var(--mono);padding:12px 22px;border-radius:8px;cursor:pointer;transition:transform .15s ease,background .2s ease;border:1px solid transparent}
+.btn:active{transform:scale(.97)}
+.btn-primary{background:var(--green);color:#052e13}
+.btn-primary:hover{background:#34d96f}
+.btn-ghost{border-color:var(--border2);color:var(--text)}
+.btn-ghost:hover{border-color:var(--green);color:var(--green)}
+.btn:focus-visible,a:focus-visible{outline:2px solid var(--green);outline-offset:3px}
+.ico{width:16px;height:16px;stroke:currentColor;stroke-width:2;fill:none;stroke-linecap:round;stroke-linejoin:round;flex:none}
+/* reveal */
+.rv{opacity:0;transform:translateY(14px);transition:opacity .5s ease,transform .5s ease}
+.rv.in{opacity:1;transform:none}
+@media (prefers-reduced-motion: reduce){
+  .rv{opacity:1;transform:none;transition:none}
+  html{scroll-behavior:auto}
+  .cursor{animation:none}
+}
+/* ── nav ── */
+nav{position:sticky;top:0;z-index:50;background:rgba(15,23,42,.85);backdrop-filter:blur(12px);border-bottom:1px solid var(--border)}
+.nav-in{max-width:var(--maxw);margin:0 auto;padding:14px 24px;display:flex;align-items:center;gap:28px}
+.wordmark{font:800 18px var(--mono)}
+.wordmark .dot{color:var(--amber)}
+.wordmark .recall{color:var(--green);font-weight:600}
+.nav-links{display:flex;gap:22px;font:500 13.5px var(--sans);color:var(--muted);margin-left:8px}
+.nav-links a:hover{color:var(--text)}
+.nav-right{margin-left:auto;display:flex;gap:10px;align-items:center}
+.gh-star{display:inline-flex;align-items:center;gap:7px;font:600 13px var(--mono);border:1px solid var(--border2);padding:8px 14px;border-radius:8px}
+.gh-star:hover{border-color:var(--green)}
+@media(max-width:780px){.nav-links{display:none}}
+/* ── hero ── */
+.hero{padding:110px 0 80px;text-align:center;background:
+  radial-gradient(900px 420px at 50% -10%, rgba(34,197,94,.08), transparent 65%)}
+.badge{display:inline-flex;align-items:center;gap:8px;font:500 13px var(--mono);color:var(--muted);border:1px solid var(--border);border-radius:99px;padding:7px 16px;margin-bottom:28px}
+.badge b{color:var(--green);font-weight:600}
+.hero h1{font-size:clamp(34px,5.4vw,58px);line-height:1.12;font-weight:800;max-width:880px;margin:0 auto 22px}
+.hero h1 .g{color:var(--green)}
+.hero .sub{margin:0 auto 36px}
+.hero-ctas{display:flex;gap:14px;justify-content:center;flex-wrap:wrap;margin-bottom:56px}
+/* terminal */
+.term{max-width:760px;margin:0 auto;background:var(--bg2);border:1px solid var(--border);border-radius:14px;text-align:left;box-shadow:0 24px 60px -30px rgba(0,0,0,.6)}
+.term-bar{display:flex;align-items:center;gap:8px;padding:12px 16px;border-bottom:1px solid var(--border)}
+.dotc{width:11px;height:11px;border-radius:50%}
+.term-tabs{margin-left:14px;display:flex;gap:4px}
+.ttab{font:600 12px var(--mono);color:var(--faint);padding:5px 12px;border-radius:6px;cursor:pointer;border:none;background:none}
+.ttab.on{background:var(--surface);color:var(--green)}
+.term-body{padding:20px 22px;font:13.5px/1.85 var(--mono);overflow-x:auto;min-height:178px}
+.tl .p{color:var(--green)}
+.tl .c{color:var(--faint)}
+.tl .o{color:var(--muted)}
+.cursor{display:inline-block;width:8px;height:15px;background:var(--green);vertical-align:-2px;animation:blink 1.1s steps(1) infinite}
+@keyframes blink{50%{opacity:0}}
+/* ── stats band ── */
+.band{border-top:1px solid var(--border);border-bottom:1px solid var(--border);background:var(--bg2)}
+.stats{display:grid;grid-template-columns:repeat(4,1fr);gap:1px;background:var(--border)}
+.stat{background:var(--bg2);padding:34px 20px;text-align:center}
+.stat b{display:block;font:800 34px var(--mono);color:var(--text)}
+.stat span{font:500 12.5px var(--mono);color:var(--faint);letter-spacing:.08em;text-transform:uppercase}
+@media(max-width:780px){.stats{grid-template-columns:repeat(2,1fr)}}
+/* ── narrative ── */
+.split{display:grid;grid-template-columns:1fr 1fr;gap:64px;align-items:center}
+@media(max-width:880px){.split{grid-template-columns:1fr}}
+.story-step{display:flex;gap:16px;padding:18px 0;border-bottom:1px solid var(--border)}
+.story-step:last-child{border-bottom:none}
+.story-ic{width:38px;height:38px;border-radius:9px;background:var(--surface);border:1px solid var(--border2);display:flex;align-items:center;justify-content:center;flex:none}
+.story-ic .ico{width:18px;height:18px;color:var(--red)}
+.story-step.good .story-ic .ico{color:var(--green)}
+.story-step h3{font-size:16px;margin-bottom:4px}
+.story-step p{color:var(--muted);font-size:14.5px}
+/* ── proof / research band ── */
+.proof{background:#070D1B;border-top:1px solid var(--border);border-bottom:1px solid var(--border)}
+.proof h2{font-size:clamp(26px,3.6vw,40px);font-weight:800}
+.proof h2 .mono-tag{color:var(--green)}
+.bench-tiles{display:grid;grid-template-columns:repeat(4,1fr);gap:14px;margin:44px 0 36px}
+.btile{background:var(--surface2);border:1px solid var(--border);border-radius:var(--r);padding:24px 18px;text-align:center}
+.btile b{display:block;font:800 32px var(--mono);color:var(--green)}
+.btile span{font:500 12px var(--mono);color:var(--faint);letter-spacing:.08em;text-transform:uppercase}
+@media(max-width:780px){.bench-tiles{grid-template-columns:repeat(2,1fr)}}
+.bars{margin:8px 0 28px}
+.bar-row{display:grid;grid-template-columns:170px 1fr 64px;gap:14px;align-items:center;margin:14px 0;font:600 13px var(--mono)}
+.bar-track{height:26px;background:var(--surface);border-radius:5px;overflow:hidden}
+.bar-fill{height:100%;width:0;background:var(--green);border-radius:5px;transition:width 1s ease .2s}
+.bar-fill.na{background:repeating-linear-gradient(45deg,var(--surface2) 0 8px,var(--surface) 8px 16px);width:100%!important;opacity:.5}
+.bar-row .val{color:var(--green);text-align:right}
+.bar-row .val.na{color:var(--faint)}
+.bar-row .lbl{color:var(--muted)}
+.summary-box{background:var(--surface2);border:1px solid var(--border);border-left:3px solid var(--green);border-radius:var(--r);padding:22px 26px;font-size:14.5px;color:var(--muted);max-width:760px}
+.summary-box b{color:var(--text)}
+.summary-box code{font:600 12.5px var(--mono);color:var(--green);background:var(--bg);padding:2px 8px;border-radius:5px}
+/* ── how it works ── */
+.steps{display:grid;grid-template-columns:repeat(3,1fr);gap:18px;margin-top:48px}
+@media(max-width:880px){.steps{grid-template-columns:1fr}}
+.step{background:var(--surface2);border:1px solid var(--border);border-radius:var(--r);padding:28px}
+.step .n{font:800 13px var(--mono);color:var(--green);letter-spacing:.1em}
+.step h3{margin:10px 0 8px;font-size:17px}
+.step p{color:var(--muted);font-size:14.5px}
+.step code{font:600 12.5px var(--mono);color:var(--amber)}
+/* ── screenshots ── */
+.shots{display:grid;grid-template-columns:1fr 1fr;gap:18px;margin-top:48px}
+.shots .full{grid-column:1/-1}
+.shot{border:1px solid var(--border);border-radius:14px;overflow:hidden;background:var(--bg2)}
+.shot figcaption{font:500 13px var(--mono);color:var(--faint);padding:12px 18px;border-top:1px solid var(--border)}
+@media(max-width:780px){.shots{grid-template-columns:1fr}}
+/* ── features ── */
+.feats{display:grid;grid-template-columns:repeat(3,1fr);gap:18px;margin-top:48px}
+@media(max-width:980px){.feats{grid-template-columns:1fr 1fr}}
+@media(max-width:680px){.feats{grid-template-columns:1fr}}
+.feat{background:var(--surface2);border:1px solid var(--border);border-radius:var(--r);padding:26px;transition:border-color .25s ease,transform .25s ease}
+.feat:hover{border-color:var(--green-dim);transform:translateY(-3px)}
+.feat .fi{width:40px;height:40px;border-radius:9px;background:var(--bg);border:1px solid var(--border2);display:flex;align-items:center;justify-content:center;margin-bottom:16px}
+.feat .fi .ico{width:19px;height:19px;color:var(--green)}
+.feat h3{font-size:16px;margin-bottom:8px}
+.feat p{color:var(--muted);font-size:14px}
+.first-tag{display:inline-block;font:700 10px var(--mono);letter-spacing:.12em;color:var(--amber);border:1px solid rgba(255,180,84,.35);border-radius:5px;padding:2px 8px;margin-bottom:12px}
+/* ── compare ── */
+table{width:100%;border-collapse:collapse;margin-top:44px;font-size:14px}
+th,td{padding:14px 16px;text-align:center;border-bottom:1px solid var(--border)}
+th{font:600 13px var(--mono);color:var(--faint);text-transform:uppercase;letter-spacing:.06em}
+td:first-child,th:first-child{text-align:left}
+td:first-child{color:var(--muted)}
+.col-us{background:rgba(34,197,94,.05)}
+th.col-us{color:var(--green)}
+.yes{color:var(--green);font-weight:700}
+.no{color:var(--faint)}
+.warn{color:var(--amber)}
+/* ── trust ── */
+.trust{display:grid;grid-template-columns:repeat(3,1fr);gap:18px;margin-top:48px}
+@media(max-width:880px){.trust{grid-template-columns:1fr}}
+/* ── adapters ── */
+.adapters{display:flex;gap:12px;flex-wrap:wrap;margin-top:36px}
+.adp{display:inline-flex;align-items:center;gap:9px;font:600 13px var(--mono);border:1px solid var(--border2);border-radius:99px;padding:10px 20px;color:var(--text)}
+.adp.live{border-color:var(--green-dim)}
+.adp.live .dot2{background:var(--green)}
+.dot2{width:8px;height:8px;border-radius:50%;background:var(--faint);flex:none}
+.adp span{color:var(--faint);font-weight:500}
+/* ── next ── */
+.next-cards{display:grid;grid-template-columns:repeat(3,1fr);gap:18px;margin-top:48px}
+@media(max-width:880px){.next-cards{grid-template-columns:1fr}}
+/* ── cta ── */
+.cta{text-align:center;background:
+  radial-gradient(700px 320px at 50% 120%, rgba(34,197,94,.10), transparent 70%)}
+.cta h2{font-size:clamp(28px,4vw,46px);font-weight:800;margin-bottom:18px}
+.install-line{display:inline-flex;align-items:center;gap:14px;background:var(--bg2);border:1px solid var(--border);border-radius:10px;padding:16px 22px;font:600 14px var(--mono);color:var(--green);margin:26px 0 34px;cursor:pointer;max-width:92vw;overflow-x:auto}
+.install-line:hover{border-color:var(--green-dim)}
+footer{border-top:1px solid var(--border);padding:48px 0;color:var(--faint);font-size:13.5px}
+.foot{display:flex;justify-content:space-between;gap:24px;flex-wrap:wrap;align-items:center}
+.foot-links{display:flex;gap:22px}
+.foot-links a:hover{color:var(--text)}
+</style>
+</head>
+<body>
+
+<nav>
+  <div class="nav-in">
+    <a class="wordmark" href="#">fable<span class="dot">·</span><span class="recall">Recall</span></a>
+    <div class="nav-links">
+      <a href="#how">How it works</a>
+      <a href="#features">Features</a>
+      <a href="#benchmarks">Benchmarks</a>
+      <a href="#compare">Compare</a>
+      <a href="https://github.com/grooverLab/fable/blob/main/docs/ARCHITECTURE.md">Docs</a>
+    </div>
+    <div class="nav-right">
+      <a class="gh-star" href="https://github.com/grooverLab/fable" aria-label="Star fable Recall on GitHub">
+        <svg class="ico" viewBox="0 0 24 24"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg>
+        Star on GitHub
+      </a>
+    </div>
+  </div>
+</nav>
+
+<header class="hero">
+  <div class="wrap">
+    <div class="badge rv">100% local · zero API keys · <b>open source, MIT</b></div>
+    <h1 class="rv">AI memory that was<br>already on <span class="g">your machine</span></h1>
+    <p class="sub rv">Your coding agent wrote everything down — every decision, every fix, every 2&nbsp;AM breakthrough. Then it locked the memory away and scheduled it for deletion. fable&nbsp;Recall is the infrastructure that unlocks it.</p>
+    <div class="hero-ctas rv">
+      <a class="btn btn-primary" href="https://github.com/grooverLab/fable">
+        <svg class="ico" viewBox="0 0 24 24"><path d="M9 19c-5 1.5-5-2.5-7-3m14 6v-3.87a3.37 3.37 0 0 0-.94-2.61c3.14-.35 6.44-1.54 6.44-7A5.44 5.44 0 0 0 20 4.77 5.07 5.07 0 0 0 19.91 1S18.73.65 16 2.48a13.38 13.38 0 0 0-7 0C6.27.65 5.09 1 5.09 1A5.07 5.07 0 0 0 5 4.77a5.44 5.44 0 0 0-1.5 3.78c0 5.42 3.3 6.61 6.44 7A3.37 3.37 0 0 0 9 18.13V22"/></svg>
+        Get started — it's free
+      </a>
+      <a class="btn btn-ghost" href="#how">See how it works</a>
+    </div>
+
+    <div class="term rv" role="region" aria-label="Quickstart terminal">
+      <div class="term-bar">
+        <span class="dotc" style="background:#ff5f57"></span><span class="dotc" style="background:#febc2e"></span><span class="dotc" style="background:#28c840"></span>
+        <div class="term-tabs" role="tablist">
+          <button class="ttab on" role="tab" aria-selected="true" data-t="cli">CLI</button>
+          <button class="ttab" role="tab" aria-selected="false" data-t="mcp">Agent (MCP)</button>
+          <button class="ttab" role="tab" aria-selected="false" data-t="hooks">Hooks</button>
+        </div>
+      </div>
+      <div class="term-body" id="termbody"></div>
+    </div>
+  </div>
+</header>
+
+<div class="band">
+  <div class="stats">
+    <div class="stat rv"><b>191k</b><span>records indexed (author's archive)</span></div>
+    <div class="stat rv"><b>6.6s</b><span>full re-index</span></div>
+    <div class="stat rv"><b>160</b><span>tests passing</span></div>
+    <div class="stat rv"><b>0</b><span>bytes leave your machine</span></div>
+  </div>
+</div>
+
+<section id="problem">
+  <div class="wrap split">
+    <div class="rv">
+      <div class="kicker">The problem</div>
+      <h2 style="font-size:clamp(24px,3.4vw,36px);margin:14px 0 16px">Destroyed by design</h2>
+      <p class="sub">Coding agents persist every conversation to disk — then systematically make it unusable. fable&nbsp;Recall treats the transcript as what it actually is: <b style="color:var(--text)">the canonical memory substrate</b>.</p>
+    </div>
+    <div>
+      <div class="story-step rv">
+        <div class="story-ic"><svg class="ico" viewBox="0 0 24 24"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg></div>
+        <div><h3>Compaction walls it off</h3><p>At ~95% context, your agent summarizes and moves on. The detail behind the wall is locked away mid-session.</p></div>
+      </div>
+      <div class="story-step rv">
+        <div class="story-ic"><svg class="ico" viewBox="0 0 24 24"><path d="M3 6h18"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg></div>
+        <div><h3>Cleanup deletes it</h3><p>Claude Code removes transcripts after 30 days by default. Your proof of <i>why</i> — gone, silently.</p></div>
+      </div>
+      <div class="story-step good rv">
+        <div class="story-ic"><svg class="ico" viewBox="0 0 24 24"><path d="M12 2v6m0 0 3-3m-3 3L9 5"/><rect x="3" y="10" width="18" height="11" rx="2"/><path d="M8 15h8"/></svg></div>
+        <div><h3>fable Recall unlocks it</h3><p>Indexed before the wall goes up, sealed before deletion, recalled byte-identical — by you or by the agent itself.</p></div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section class="proof" id="benchmarks">
+  <div class="wrap">
+    <div class="kicker rv">Benchmarks</div>
+    <h2 class="rv" style="margin:14px 0 8px">Built for developers who want<br><span class="mono-tag">&lt;proof&gt;</span>, not promises</h2>
+    <p class="sub rv">Retrieval measured on a real six-month archive — 191,000 records, 6,000 conversations. Reproducible with one command.</p>
+
+    <div class="bench-tiles">
+      <div class="btile rv"><b>76.7</b><span>recall@1 (%)</span></div>
+      <div class="btile rv"><b>90.0</b><span>recall@5 (%)</span></div>
+      <div class="btile rv"><b>135ms</b><span>search p50</span></div>
+      <div class="btile rv"><b>337ms</b><span>search p95</span></div>
+    </div>
+
+    <div class="bars rv" aria-label="Benchmark comparison bars">
+      <div class="bar-row"><span class="lbl">recall@1 — fable</span><div class="bar-track"><div class="bar-fill" data-w="76.7%"></div></div><span class="val">76.7</span></div>
+      <div class="bar-row"><span class="lbl">recall@5 — fable</span><div class="bar-track"><div class="bar-fill" data-w="90%"></div></div><span class="val">90.0</span></div>
+      <div class="bar-row"><span class="lbl">any competitor</span><div class="bar-track"><div class="bar-fill na"></div></div><span class="val na">n/a</span></div>
+    </div>
+
+    <div class="summary-box rv">
+      <b>Summary.</b> Queries are card titles — what a user actually types weeks later — and the expected conversation must rank. Hybrid retrieval: SQLite FTS5 (BM25) fused with optional local embeddings (Ollama). <b>No comparable tool publishes retrieval numbers at all</b> — the striped bar isn't a jab, it's the state of the field. Reproduce: <code>python3 scripts/benchmark.py</code>
+    </div>
+  </div>
+</section>
+
+<section id="how">
+  <div class="wrap">
+    <div class="kicker rv">How it works</div>
+    <h2 class="rv" style="font-size:clamp(24px,3.4vw,36px);margin:14px 0 8px">Add nothing. fable remembers.</h2>
+    <p class="sub rv">No instrumentation, no schema, no "memory writes." The transcripts already exist — fable Recall turns them into infrastructure.</p>
+    <div class="steps">
+      <div class="step rv"><span class="n">01 — DISCOVER</span><h3>Index every conversation</h3><p>One command walks every project and backup vault into a local SQLite map: full-text, structure, file edits, costs. <code>fable discover</code> — 6.6s for 191k records.</p></div>
+      <div class="step rv"><span class="n">02 — PROTECT</span><h3>Hooks beat the destroyers</h3><p>A PreCompact hook seals the full transcript the instant before compaction; checkpoints catch script edits; the 30-day deletion stops mattering.</p></div>
+      <div class="step rv"><span class="n">03 — RECALL</span><h3>You ask. The agent asks.</h3><p>Dashboard, CLI, or MCP tools the agent calls itself: <code>fable_search</code>, <code>fable_thread</code>, <code>fable_remember</code> — byte-identical answers under a token budget.</p></div>
+    </div>
+  </div>
+</section>
+
+<section style="padding-top:0">
+  <div class="wrap">
+    <div class="shots">
+      <figure class="shot rv"><img src="assets/search.png" alt="Search across every conversation with scope, model and agent filters" loading="lazy" width="1500" height="800"><figcaption>Search six months of decisions — scoped to a project, a transcript, or everywhere</figcaption></figure>
+      <figure class="shot rv"><img src="assets/dashboard.png" alt="Usage and cost analytics dashboard with per-model breakdown" loading="lazy" width="1500" height="800"><figcaption>Usage &amp; cost telemetry — per project, per model, drill-down</figcaption></figure>
+      <figure class="shot full rv"><img src="assets/compose.png" alt="The Loom: compose a new session from threads across projects" loading="lazy" width="1500" height="800"><figcaption>The Loom — weave threads from any project into a new session your agent resumes as its own memory</figcaption></figure>
+    </div>
+  </div>
+</section>
+
+<section id="features" style="padding-top:24px">
+  <div class="wrap">
+    <div class="kicker rv">Capabilities</div>
+    <h2 class="rv" style="font-size:clamp(24px,3.4vw,36px);margin:14px 0 8px">Five things nothing else does</h2>
+    <div class="feats">
+      <div class="feat rv"><span class="first-tag">FIRST OF ITS KIND</span><div class="fi"><svg class="ico" viewBox="0 0 24 24"><path d="M12 3v18M5 7l7-4 7 4M5 17l7 4 7-4"/></svg></div><h3>Composed Sessions</h3><p>Hand-pick conversations from any project, any month, in your order — fable builds a new session the agent resumes as its own lived history. Verified: signatures survive restitching.</p></div>
+      <div class="feat rv"><span class="first-tag">FIRST OF ITS KIND</span><div class="fi"><svg class="ico" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg></div><h3>File time-travel</h3><p>Transcripts accidentally versioned every file your agent touched. Reconstruct any file's full edit history; diff any two moments of its life; jump to the conversation that made the change.</p></div>
+      <div class="feat rv"><span class="first-tag">FIRST OF ITS KIND</span><div class="fi"><svg class="ico" viewBox="0 0 24 24"><path d="M20 7h-9M14 17H5"/><circle cx="17" cy="17" r="3"/><circle cx="7" cy="7" r="3"/></svg></div><h3>Transcript surgery</h3><p>Remove dead threads from a bloated session — simulated first, re-stitched cleanly, every removed byte recallable forever. Reversible by construction.</p></div>
+      <div class="feat rv"><div class="fi"><svg class="ico" viewBox="0 0 24 24"><path d="M12 22a7 7 0 0 0 7-7c0-2-1-3.9-3-5.5s-3.5-4-4-6.5c-.5 2.5-2 4.9-4 6.5C6 11.1 5 13 5 15a7 7 0 0 0 7 7z"/></svg></div><h3>Pruning that loses nothing</h3><p>Slim a heavy session before resume — itemized savings preview, vault backup sealed first, auto-trigger at a context threshold you set.</p></div>
+      <div class="feat rv"><div class="fi"><svg class="ico" viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg></div><h3>Memory diff</h3><p>See exactly what any cleanup cost any conversation — generation by generation, byte by byte. Nothing else can even show you what was lost.</p></div>
+      <div class="feat rv"><div class="fi"><svg class="ico" viewBox="0 0 24 24"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/></svg></div><h3>Memory graph, mined</h3><p>An Obsidian-style graph of threads, files and topics — links mined from what actually happened, not from tags anyone had to remember to write.</p></div>
+    </div>
+  </div>
+</section>
+
+<section id="compare" style="padding-top:24px">
+  <div class="wrap">
+    <div class="kicker rv">Compare</div>
+    <h2 class="rv" style="font-size:clamp(24px,3.4vw,36px);margin:14px 0 8px">A different plane, not a different vendor</h2>
+    <p class="sub rv">Everyone else builds a <i>replacement</i> memory — summaries, extracted facts, vector stores. fable Recall unlocks the real one.</p>
+    <div style="overflow-x:auto" class="rv">
+    <table>
+      <thead><tr><th></th><th class="col-us">fable Recall</th><th>claude-mem</th><th>mem0 / Letta</th><th>native</th></tr></thead>
+      <tbody>
+        <tr><td>Memory = your actual conversations</td><td class="col-us yes">✓</td><td class="no">summaries</td><td class="no">fact snippets</td><td class="warn">locked</td></tr>
+        <tr><td>Works with zero LLM calls</td><td class="col-us yes">✓ core needs none</td><td class="no">LLM required</td><td class="no">LLM required</td><td class="yes">✓</td></tr>
+        <tr><td>Survives 30-day deletion &amp; /clear</td><td class="col-us yes">✓</td><td class="warn">its summaries do</td><td class="no">✗</td><td class="no">✗</td></tr>
+        <tr><td>Agent self-query (MCP)</td><td class="col-us yes">✓</td><td class="yes">✓</td><td class="no">✗</td><td class="no">✗</td></tr>
+        <tr><td>Compose / time-travel / surgery / diff</td><td class="col-us yes">✓ first of its kind</td><td class="no">✗</td><td class="no">✗</td><td class="no">✗</td></tr>
+        <tr><td>Fully offline, zero API keys</td><td class="col-us yes">✓</td><td class="yes">✓</td><td class="no">✗</td><td class="yes">✓</td></tr>
+        <tr><td>Footprint</td><td class="col-us yes">one SQLite file</td><td class="warn">Node + Chroma daemon</td><td class="warn">cloud / Docker</td><td class="no">—</td></tr>
+      </tbody>
+    </table>
+    </div>
+    <p class="rv" style="color:var(--faint);font-size:13.5px;margin-top:18px">Fair is fair: mem0 fits multi-LLM production agents; ccusage goes deeper on billing analytics. Different jobs — both compatible with fable Recall.</p>
+  </div>
+</section>
+
+<section style="padding-top:24px">
+  <div class="wrap">
+    <div class="kicker rv">Trust model</div>
+    <h2 class="rv" style="font-size:clamp(24px,3.4vw,36px);margin:14px 0 8px">Local-first is the architecture,<br>not a checkbox</h2>
+    <div class="trust">
+      <div class="step rv"><div class="fi" style="margin-bottom:14px"><svg class="ico" viewBox="0 0 24 24"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg></div><h3>Nothing leaves your machine</h3><p>Indexing, search, recall, hooks, MCP, dashboard — all local. The dashboard binds to 127.0.0.1. There is no telemetry to opt out of.</p></div>
+      <div class="step rv"><div class="fi" style="margin-bottom:14px"><svg class="ico" viewBox="0 0 24 24"><path d="M15 7h3a5 5 0 0 1 0 10h-3m-6 0H6A5 5 0 0 1 6 7h3"/><line x1="8" y1="12" x2="16" y2="12"/></svg></div><h3>Zero dependencies</h3><p>Python stdlib only. No Node, no Chroma, no daemon cemetery, no API key for any core feature. Optional extras stay optional: free Gemma, your Claude plan, or fully-offline Ollama.</p></div>
+      <div class="step rv"><div class="fi" style="margin-bottom:14px"><svg class="ico" viewBox="0 0 24 24"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5v14a9 3 0 0 0 18 0V5"/><path d="M3 12a9 3 0 0 0 18 0"/></svg></div><h3>One SQLite file</h3><p>Your entire memory is a file you can copy, back up, or carry on a USB stick. Originals are never modified — recall is byte-identical by seek-and-read.</p></div>
+    </div>
+  </div>
+</section>
+
+<section style="padding-top:24px">
+  <div class="wrap">
+    <div class="kicker rv">Infrastructure, not a plugin</div>
+    <h2 class="rv" style="font-size:clamp(24px,3.4vw,36px);margin:14px 0 8px">The transcript is the universal substrate</h2>
+    <p class="sub rv">Every AI coding agent persists conversations. fable Recall is built against that substrate — adapters make it speak each agent's dialect.</p>
+    <div class="adapters rv">
+      <span class="adp live"><span class="dot2"></span>Claude Code <span>· live</span></span>
+      <span class="adp"><span class="dot2"></span>Codex CLI <span>· roadmap</span></span>
+      <span class="adp"><span class="dot2"></span>Gemini CLI <span>· roadmap</span></span>
+      <span class="adp"><span class="dot2"></span>opencode <span>· roadmap</span></span>
+    </div>
+  </div>
+</section>
+
+<section style="padding-top:24px">
+  <div class="wrap">
+    <div class="kicker rv">What we're building next</div>
+    <div class="next-cards">
+      <div class="step rv"><h3>Heredoc mining</h3><p>Recover file states from <code>cat &gt; file</code> Bash inputs — turning the last class of unknowable history into anchors.</p></div>
+      <div class="step rv"><h3>More agents</h3><p>The adapter layer generalizes: any CLI that writes transcripts gets the full recall stack — search, hooks, time-travel, compose.</p></div>
+      <div class="step rv"><h3>Benchmark suite</h3><p>Expanding the published retrieval benchmark into a reproducible suite others can run on their own archives — and compete on.</p></div>
+    </div>
+  </div>
+</section>
+
+<section class="cta" id="get-started">
+  <div class="wrap">
+    <h2 class="rv">Your agent already remembers.<br><span style="color:var(--green)">Let it prove it.</span></h2>
+    <div class="install-line rv" id="copyline" role="button" tabindex="0" aria-label="Copy install command">
+      <svg class="ico" viewBox="0 0 24 24"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
+      <span id="copytext">pipx install git+https://github.com/grooverLab/fable</span>
+      <svg class="ico" viewBox="0 0 24 24" style="color:var(--faint)"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+    </div>
+    <div>
+      <a class="btn btn-primary" href="https://github.com/grooverLab/fable">View on GitHub</a>
+      <a class="btn btn-ghost" style="margin-left:10px" href="https://github.com/grooverLab/fable#quickstart">Read the quickstart</a>
+    </div>
+    <p class="rv" style="color:var(--faint);font-size:13px;margin-top:26px">Try it risk-free on the bundled fictional corpus: <code style="font-family:var(--mono);color:var(--muted)">python3 demo/seed_demo.py &amp;&amp; fable --db demo/demo.db serve</code></p>
+  </div>
+</section>
+
+<footer>
+  <div class="wrap foot">
+    <span class="wordmark" style="font-size:15px">fable<span class="dot">·</span><span class="recall">Recall</span></span>
+    <div class="foot-links">
+      <a href="https://github.com/grooverLab/fable">GitHub</a>
+      <a href="https://github.com/grooverLab/fable/blob/main/ROADMAP.md">Roadmap</a>
+      <a href="https://github.com/grooverLab/fable/blob/main/docs/ARCHITECTURE.md">Architecture</a>
+      <a href="https://github.com/grooverLab/fable/blob/main/CONTRIBUTING.md">Contributing</a>
+      <a href="https://github.com/grooverLab/fable/discussions">Discussions</a>
+    </div>
+    <span>MIT · local-first forever · built with Claude Code, for AI agents</span>
+  </div>
+</footer>
+
+<script>
+/* terminal tabs + typing */
+const SNIPPETS={
+cli:[['p','$ '],['t','pipx install git+https://github.com/grooverLab/fable'],['n'],
+     ['p','$ '],['t','fable discover'],['n'],
+     ['o','  191,234 records · 6,151 conversations · indexed in 6.6s'],['n'],
+     ['p','$ '],['t','fable search "why did we pick redis"'],['n'],
+     ['o','  ↳ 3 conversations · the decision, byte-identical · 135ms']],
+mcp:[['c','# inside any session — the agent calls fable itself'],['n'],
+     ['o','> "What did we decide about the auth layer last month?"'],['n'],['n'],
+     ['p','⚙ '],['t','fable_search("auth layer decision")'],['n'],
+     ['o','  ↳ quoting the original conversation, 2026-05-14:'],['n'],
+     ['o','  "JWT refresh in middleware — sessions table stays…"']],
+hooks:[['c','# before compaction destroys context:'],['n'],
+     ['p','⚡ '],['t','PreCompact → vault sealed (8.1MB, byte-identical)'],['n'],
+     ['c','# when the session resumes:'],['n'],
+     ['p','⚡ '],['t','SessionStart → re-teaches what the summary dropped'],['n'],
+     ['o','  the wall stops costing you.']]
+};
+const tb=document.getElementById('termbody');
+let typing=0;
+function renderTerm(key,instant){
+  typing++; const my=typing;
+  const parts=SNIPPETS[key]; tb.innerHTML='';
+  const line=document.createElement('div'); line.className='tl'; tb.appendChild(line);
+  let cur=line;
+  const reduced=matchMedia('(prefers-reduced-motion: reduce)').matches;
+  (async()=>{
+    for(const seg of parts){
+      if(my!==typing)return;
+      if(seg[0]==='n'){cur=document.createElement('div');cur.className='tl';tb.appendChild(cur);continue}
+      const span=document.createElement('span');
+      span.className=seg[0]==='p'?'p':seg[0]==='c'?'c':seg[0]==='o'?'o':'';
+      cur.appendChild(span);
+      if(instant||reduced||seg[0]!=='t'){span.textContent=seg[1]}
+      else{for(const ch of seg[1]){if(my!==typing)return;span.textContent+=ch;await new Promise(r=>setTimeout(r,14))}}
+    }
+    const c=document.createElement('span');c.className='cursor';cur.appendChild(c);
+  })();
+}
+document.querySelectorAll('.ttab').forEach(b=>b.addEventListener('click',()=>{
+  document.querySelectorAll('.ttab').forEach(x=>{x.classList.remove('on');x.setAttribute('aria-selected','false')});
+  b.classList.add('on');b.setAttribute('aria-selected','true');renderTerm(b.dataset.t,false);
+}));
+renderTerm('cli',false);
+
+/* reveals */
+const io=new IntersectionObserver(es=>es.forEach(e=>{if(e.isIntersecting){e.target.classList.add('in');io.unobserve(e.target)}}),{threshold:.12});
+document.querySelectorAll('.rv').forEach(el=>io.observe(el));
+
+/* benchmark bars animate on view */
+const bio=new IntersectionObserver(es=>es.forEach(e=>{if(e.isIntersecting){
+  e.target.querySelectorAll('.bar-fill[data-w]').forEach(f=>f.style.width=f.dataset.w);bio.unobserve(e.target)}}),{threshold:.4});
+document.querySelectorAll('.bars').forEach(el=>bio.observe(el));
+
+/* copy install */
+const cl=document.getElementById('copyline');
+cl.addEventListener('click',async()=>{try{await navigator.clipboard.writeText(document.getElementById('copytext').textContent);
+  const t=document.getElementById('copytext');const old=t.textContent;t.textContent='copied ✓';setTimeout(()=>t.textContent=old,1200)}catch(e){}});
+cl.addEventListener('keydown',e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();cl.click()}});
+</script>
+</body>
+</html>
