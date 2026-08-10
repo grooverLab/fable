@@ -2911,6 +2911,25 @@ class Component extends DCLogic {
 
   renderVals(){
     const C=this.C, st=this.state, fmt=this.fmt;
+    /* ── VIEW GATES ────────────────────────────────────────────────────────────
+       renderVals computes EVERY surface on every render while only one view's
+       markup is emitted. Measured at ~18-23ms per call against a 16.7ms frame
+       budget, so one re-render drops a frame and scrolling stutters.
+
+       Gate the FINAL array the template iterates, never an intermediate, and keep
+       the empty default the SAME SHAPE - an sc-for over undefined throws, over []
+       it renders nothing. That is the pattern the graph fix proved.
+
+       Attribute each value by its RENDER SITE, never by its name. Six were gated
+       by name first and four were wrong: activityFeed renders in Overview (not
+       Activity), rulesAll in Rules (not Memory), packThreads in Recall (not
+       Loom), mTop in the graph's matrix sub-view. Every one would have rendered
+       BLANK with no error, and dc_harness cannot catch it because an empty array
+       does not throw. Grep the token's mustache in the markup and read which
+       sc-if block encloses it. */
+    const onTasks=st.view==='tasks', onVault=st.view==='vault',
+          onRules=st.view==='rules', onRecall=st.view==='recall',
+          onOverview=st.view==='overview', onMemory=st.view==='memory';
     /* ── READY GATES ──────────────────────────────────────────────────────────
        build() seeds demo data so this file still renders standalone in preview.
        On the real dashboard a genuinely-EMPTY response — or a failed fetch, which
@@ -3049,7 +3068,7 @@ class Component extends DCLogic {
     const tlLabels=tlProjects.map((p,li)=>({label:p,color:TLC[li%TLC.length],count:tlCount(p),top:(tlTop+li*tlRowH)}));
     const tlClock=st.clock||new Date().toLocaleTimeString('en-GB');
     const tlTip=st.tlTip, tlTipClear=()=>this.setState({tlTip:null});
-    const packThreads=packArr.map(id=>this.threads.find(t=>t.id===id)).filter(Boolean);
+    const packThreads=!onRecall?[]:(packArr.map(id=>this.threads.find(t=>t.id===id)).filter(Boolean));
     const packTokN=packThreads.reduce((s,t)=>s+t.tokens,0), packBudget=60000;
     const packPct=Math.min(100,Math.round(packTokN/packBudget*100)), packOver=packTokN>packBudget;
     const packMeterStyle=`height:100%;width:${packPct}%;background:${packOver?C.ember:C.sage};border-radius:4px;transition:width .35s cubic-bezier(.2,.8,.3,1)`;
@@ -3142,7 +3161,7 @@ class Component extends DCLogic {
     let tk=(st.taskSel&&Array.isArray(this._taskCluster))?this._taskCluster.slice():this.tasks.slice(); if(st.taskFilter==='open')tk=tk.filter(t=>t.status!=='completed'); else if(st.taskFilter==='completed')tk=tk.filter(t=>t.status==='completed'); else if(st.taskFilter==='in_progress')tk=tk.filter(t=>t.status==='in_progress');
     const taskProj=st.taskProj||'all';
     if(taskProj!=='all')tk=tk.filter(t=>t.project===taskProj);
-    const taskProjList=['all',...new Set(this.tasks.map(t=>t.project))];
+    const taskProjList=!onTasks?[]:(['all',...new Set(this.tasks.map(t=>t.project))]);
     const taskProjPills=taskProjList.map(p=>({label:p==='all'?'all projects':p,sel:taskProj===p,go:()=>this.setState({taskProj:p}),style:`background:${taskProj===p?'var(--fc-ember)':'none'};color:${taskProj===p?'var(--fc-on-accent)':'var(--fc-muted2)'};border:1px solid ${taskProj===p?'var(--fc-ember)':'var(--fc-border)'};border-radius:7px;padding:5px 12px;font-size:10.5px;cursor:pointer;font-family:'Geist Mono',monospace;font-weight:${taskProj===p?600:400}`}));
     const _TS=this._taskStats||{};   // exact server-side counts (full ledger), not the capped list
     const _tot=_TS.total!=null?_TS.total:this.tasks.length, _done=_TS.done!=null?_TS.done:this.tasks.filter(t=>t.status==='completed').length, _openN=_TS.open!=null?_TS.open:(_tot-_done), _ideasN=_TS.ideas!=null?_TS.ideas:this.tasks.filter(t=>t.source==='idea'||t.source==='feature').length;
@@ -3279,7 +3298,7 @@ class Component extends DCLogic {
     const gViewHint={constellation:'force-style layout · node size = degree · click to inspect',radial:'concentric rings by type — concepts inside, files mid, threads outer',matrix:'adjacency matrix of the 14 most-connected nodes · ember = citation edge',hubs:'the most-connected nodes — fable\'s knowledge hubs, ranked by degree'}[gView];
     // adjacency matrix (top 14 by degree)
     const adjSet={}; this.gLinks.forEach(l=>{const ai=gAt(l.a),bi=gAt(l.b); adjSet[ai+'_'+bi]=adjSet[bi+'_'+ai]=l.cite?2:1;});
-    const mTop=this.gNodes.map((n,i)=>({i,deg:gAdj[i].length,n})).sort((a,b)=>b.deg-a.deg).slice(0,14);
+    const mTop=!vGMatrix?[]:(this.gNodes.map((n,i)=>({i,deg:gAdj[i].length,n})).sort((a,b)=>b.deg-a.deg).slice(0,14));
     const matrixCols=mTop.map(x=>({label:x.n.label.slice(0,6),color:gTypeColor(x.n.type)}));
     const matrixRows=mTop.map(rn=>({ label:rn.n.label, color:gTypeColor(rn.n.type), open:()=>this.setState({gSel:rn.i}),
       cells:mTop.map(cn=>{ const v=rn.i===cn.i?-1:(adjSet[rn.i+'_'+cn.i]||0); const tip=v>0?(rn.n.label+' ↔ '+cn.n.label+(v===2?' · citation edge':' · co-occurs')):(rn.i===cn.i?rn.n.label+' (self)':rn.n.label+' ↔ '+cn.n.label+' · no link'); return {bg:v===-1?'var(--fc-border)':v===2?C.ember:v===1?'rgba(var(--fc-sage-rgb),.55)':'var(--fc-surface-2)', onTip:gTipShow(tip)}; }) }));
@@ -3791,7 +3810,7 @@ class Component extends DCLogic {
     // ── the compaction wall (hero) ──
     const recentProj=this.threads.slice().sort((a,b)=>a.days-b.days)[0].project;
     const selProj=st.selProj||recentProj, selProjUser=!!st.selProjUser;
-    const projThreads=this.threads.filter(t=>t.project===selProj);
+    const projThreads=!onOverview?[]:(this.threads.filter(t=>t.project===selProj));
     const NB=116, WW=720;
     // real kept-vs-total ratio from this.win (populated by loadWindow ← /api/context-composition,
     // refreshed every 20s on overview) sets where LOCKED-BY-COMPACTION ends and LIVE begins, instead
@@ -3855,7 +3874,7 @@ class Component extends DCLogic {
     ];
     const metricCards=mDefs.map(m=>({...m, go:()=>this.nav(m.nav)}));
     const benchGauges=this.bench.map(b=>{ const g=this.gauge(b.pct); return {label:b.label,pct:b.pct.toFixed(1)+'%',r:g.r,track:g.track,val:g.val}; });
-    const liveMetrics=[{k:'active rules',v:rulesReady?String(this.rules.filter(r=>r.status==='active').length):NA,c:C.sage},{k:'friction signals',v:String((this.triageQ||[]).filter(c=>c.kind==='friction').length),c:C.ember},{k:'vocabulary promoted',v:String(this.triageTags.length),c:C.gold},{k:'archive value',v:costsReady?('$'+fmt(this.totalUsd)):NA,c:C.bone}];
+    const liveMetrics=!onOverview?[]:([{k:'active rules',v:rulesReady?String(this.rules.filter(r=>r.status==='active').length):NA,c:C.sage},{k:'friction signals',v:String((this.triageQ||[]).filter(c=>c.kind==='friction').length),c:C.ember},{k:'vocabulary promoted',v:String(this.triageTags.length),c:C.gold},{k:'archive value',v:costsReady?('$'+fmt(this.totalUsd)):NA,c:C.bone}]);
     const calNow=Date.now(), calDAY=86400000;
     const calSpan=(this._activity&&this._activity.span_days)?this._activity.span_days-1:Math.max(60,...this.threads.map(t=>t.days||0));
     const calWeeks=Math.ceil((calSpan+1)/7), calN=calWeeks*7;
@@ -3897,9 +3916,9 @@ class Component extends DCLogic {
     // that never matched a real prompt_id, so it always fell back to this.threads[0]). ══
     const vmap={full:{c:C.ember,o:'1'},pruned:{c:C.gold,o:'.5'},absent:{c:'var(--fc-surface-3)',o:'1'}};
     const vaultProj=st.vaultProj||'all';
-    const vaultProjList=['all',...new Set(this.threads.map(t=>t.project))];
+    const vaultProjList=!onVault?[]:(['all',...new Set(this.threads.map(t=>t.project))]);
     const vaultProjPills=vaultProjList.map(p=>({label:p==='all'?'all projects':p,sel:vaultProj===p,go:()=>this.setState({vaultProj:p,vaultThread:null}),style:`background:${vaultProj===p?'var(--fc-ember)':'none'};color:${vaultProj===p?'var(--fc-on-accent)':'var(--fc-muted2)'};border:1px solid ${vaultProj===p?'var(--fc-ember)':'var(--fc-border)'};border-radius:7px;padding:5px 12px;font-size:10.5px;cursor:pointer;font-family:'Geist Mono',monospace;font-weight:${vaultProj===p?600:400}`}));
-    const vaultThreadsAll=vaultProj==='all'?this.threads:this.threads.filter(t=>t.project===vaultProj);
+    const vaultThreadsAll=!onVault?[]:(vaultProj==='all'?this.threads:this.threads.filter(t=>t.project===vaultProj));
     const vaultThreadId=st.vaultThread||(vaultThreadsAll[0]&&vaultThreadsAll[0].id)||null;
     const vth=this.threads.find(t=>t.id===vaultThreadId)||vaultThreadsAll[0]||this.threads[0];
     const vaultThreads=vaultThreadsAll.slice(0,30).map(t=>({
@@ -3981,7 +4000,7 @@ class Component extends DCLogic {
     let vcAcc=0;
     const vTokComp=vComp.map(s=>{ const frac=(s.tokens||0)/vCompTot; const left=(vcAcc*100).toFixed(2)+'%'; vcAcc+=frac; return {role:s.label||s.key,tok:fmt(s.tokens),c:vCompRoleColor[s.key]||C.faint,w:(frac*100).toFixed(1)+'%',left,pct:Math.round(frac*100)+'%'}; });
     // related threads (share a tag) — real, unchanged shape
-    const vRelated=this.threads.filter(t=>t.id!==vth.id&&(t.tags||[]).some(tg=>(vth.tags||[]).includes(tg))).slice(0,5).map(t=>({title:t.title,project:t.project,type:t.type,color:this.typeColor(t.type),shared:t.tags.filter(tg=>vth.tags.includes(tg)).length+' shared',open:()=>this.open(t.id)}));
+    const vRelated=!onVault?[]:(this.threads.filter(t=>t.id!==vth.id&&(t.tags||[]).some(tg=>(vth.tags||[]).includes(tg))).slice(0,5).map(t=>({title:t.title,project:t.project,type:t.type,color:this.typeColor(t.type),shared:t.tags.filter(tg=>vth.tags.includes(tg)).length+' shared',open:()=>this.open(t.id)})));
     // ── FILE TIME-TRAVEL · commit railway ──
     // until the server's background file-list build is ready, show a loading state —
     // NEVER the demo seed (ftSrc=[] suppresses it). _filesReady is set by loadFileList.
@@ -4394,7 +4413,7 @@ class Component extends DCLogic {
     const effStatus=(r)=>ruleDec[r.id]||r.status;
     const rulesTab=st.rulesTab||'kept';
     const tabOf={active:'kept',candidate:'candidates',muted:'rejected'};
-    const rulesAll=this.rules.map((r,i)=>({...r,i,eff:effStatus(r)}));
+    const rulesAll=!onRules?[]:(this.rules.map((r,i)=>({...r,i,eff:effStatus(r)})));
     const cntKept=rulesAll.filter(r=>r.eff==='active').length;
     const cntCand=rulesAll.filter(r=>r.eff==='candidate').length;
     const cntRej=rulesAll.filter(r=>r.eff==='muted').length;
@@ -4490,7 +4509,7 @@ class Component extends DCLogic {
       if(_pa&&_pa.loadWindow) setTimeout(()=>_pa.loadWindow(this),0); }
     if(st.view!=='prune' && this._prFreshed) this._prFreshed=false;
     const prSessIdx=st.prSession!=null?st.prSession:0;
-    const prSessions=this.winSessions.map((s,i)=>{ const parts=s.name.split(' · '); const proj=parts[0], label=parts.slice(1).join(' · '); const total=s.full.reduce((a,b)=>a+b[1],0); const prunedTotal=s.pruned.reduce((a,b)=>a+b[1],0); const _pa0=this._pruneAnalyze; const _mt=(_pa0&&_pa0.session===s.id&&_pa0.seconds_since_modified!=null&&_pa0.fetched_at)?((_pa0.seconds_since_modified*1000)+(Date.now()-_pa0.fetched_at)):null; const msAgo=_mt!=null?_mt:s.ts?Math.max(0,Date.now()-new Date(s.ts).getTime()):null; const live=msAgo!=null&&msAgo<300000; const ago=msAgo!=null?prAgoStr(msAgo):''; const sel=prSessIdx===i; return {
+    const prSessions=this.winSessions.map((s,i)=>{ const parts=s.name.split(' · '); const proj=parts[0], label=parts.slice(1).join(' · '); const total=s.full.reduce((a,b)=>a+b[1],0); const prunedTotal=s.pruned.reduce((a,b)=>a+b[1],0); const _pa0=this._pruneAnalyze; const _mt=(_pa0&&_pa0.session===s.id&&_pa0.seconds_since_modified!=null&&_pa0.fetched_at)?((_pa0.seconds_since_modified*1000)+(Date.now()-_pa0.fetched_at)):null; const _srv=s.seconds_since_modified!=null?s.seconds_since_modified*1000:null; const msAgo=_mt!=null?_mt:(_srv!=null?_srv:(s.ts?Math.max(0,Date.now()-new Date(s.ts).getTime()):null)); const live=_mt!=null||_srv!=null?(msAgo<60000):(msAgo!=null&&msAgo<60000&&!!s.live); const ago=msAgo!=null?prAgoStr(msAgo):''; const sel=prSessIdx===i; return {
       i, proj, label, total, tokStr:fmt(total)+' tok', live, ago, sel,
       reclaimable:fmt(total-prunedTotal)+' recoverable',
       pick:()=>this.setState({prSession:i,pruneSel:[]}),

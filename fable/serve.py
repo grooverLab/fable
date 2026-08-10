@@ -161,13 +161,51 @@ def _project_activity(conn, sess_proj, days=7):
     return out
 
 
+LIVE_WINDOW_S = 60          # a transcript touched inside this window is LIVE
+
+
+def _stamp_liveness(projects):
+    """Real file-mtime liveness on EVERY listed session.
+
+    The prune picker's live/cooled badge derived from `last_ts` - the INDEXED
+    timestamp, which only advances when the Stop hook fires and so lags MINUTES
+    during a long turn. A session Claude was writing to right now read
+    "12m ago · COOLED", which is the recorded incident. It survived because the
+    fix went into /api/prune/analyze - the SELECTED session - and never into the
+    list, so every other row kept lying. Per-session analyze cannot fix a list:
+    that is one fetch per row, and rows the user has not clicked would sit
+    unknown forever.
+
+    Computed OUTSIDE the 20s cache on purpose. Liveness is a 60s window, so a
+    cached flag could call a cooled session live for a third of it. The costly
+    part (the GROUP BY over threads) stays cached; one stat() per distinct path
+    is microseconds. Owner and visiting rows share a file, hence the memo."""
+    import time as _t
+    now = _t.time()
+    ages = {}
+    for p in projects:
+        for s in p.get("sessions") or []:
+            lp = s.get("live_path")
+            if lp not in ages:
+                try:
+                    ages[lp] = (now - os.path.getmtime(lp)) if lp else None
+                except OSError:
+                    ages[lp] = None       # pruned away or moved: not live
+            age = ages[lp]
+            s["seconds_since_modified"] = None if age is None else int(age)
+            s["live"] = bool(age is not None and age < LIVE_WINDOW_S)
+            s["cooldown_remaining"] = (
+                max(0, int(LIVE_WINDOW_S - age)) if age is not None else 0)
+    return projects
+
+
 def api_projects(db_path, params):
     import time as _t
     now = _t.time()
     days = int((params.get("days") or [7])[0] or 7)
     cached = _cache_get(_PROJECTS_CACHE, days, now)
     if cached is not None:
-        return cached
+        return _stamp_liveness(cached)
     conn = fdb.connect(db_path)
     try:
         sessions = _rows(conn, """
@@ -227,7 +265,7 @@ def api_projects(db_path, params):
                         "recent_attempts": a.get("attempts", 0),
                         "recent_cards": a.get("cards", 0),
                         "last_activity": a.get("last")})
-        return _cache_put(_PROJECTS_CACHE, days, now, out)
+        return _stamp_liveness(_cache_put(_PROJECTS_CACHE, days, now, out))
     finally:
         conn.close()
 
@@ -2099,8 +2137,8 @@ def post_prune_plan(db_path, body):
     rep = preview(live)
     age = _time.time() - os.path.getmtime(live)
     rep["seconds_since_modified"] = int(age)
-    rep["active"] = age < 60
-    rep["cooldown_remaining"] = max(0, int(60 - age))
+    rep["active"] = age < LIVE_WINDOW_S
+    rep["cooldown_remaining"] = max(0, int(LIVE_WINDOW_S - age))
     return rep
 
 
@@ -2110,7 +2148,7 @@ def post_prune_apply(db_path, body):
     if not body.get("confirm"):
         raise ValueError("apply requires confirm: true")
     live = _live_path(db_path, body["session"])
-    if (_time.time() - os.path.getmtime(live) < 60
+    if (_time.time() - os.path.getmtime(live) < LIVE_WINDOW_S
             and not body.get("force")):
         raise ValueError("session looks ACTIVE (modified <60s ago) — "
                          "close it first, or pass force")
@@ -2168,7 +2206,7 @@ def post_curate_apply(db_path, body):
     if not body.get("confirm"):
         raise ValueError("apply requires confirm: true")
     live = _live_path(db_path, body["session"])
-    if (_time.time() - os.path.getmtime(live) < 60
+    if (_time.time() - os.path.getmtime(live) < LIVE_WINDOW_S
             and not body.get("force")):
         raise ValueError("session looks ACTIVE (modified <60s ago) — Claude "
                          "Code is still writing to it; /exit first, or force")
@@ -2196,8 +2234,11 @@ def api_prune_analyze(db_path, params):
     rep = slimmers.analyze_session(live)
     age = _t.time() - os.path.getmtime(live)
     rep["seconds_since_modified"] = int(age)
-    rep["active"] = age < 60
-    rep["cooldown_remaining"] = max(0, int(60 - age))
+    # Same constant the picker's badges use (via _stamp_liveness). Three literal
+    # 60s lived here while the client called anything under 5 MINUTES live, so a
+    # session could read LIVE in the list and be slimmable in the panel.
+    rep["active"] = age < LIVE_WINDOW_S
+    rep["cooldown_remaining"] = max(0, int(LIVE_WINDOW_S - age))
     return rep
 
 
@@ -2618,7 +2659,7 @@ def post_prune_slim(db_path, body):
     if not session:
         raise ValueError("session required")
     live = _live_path(db_path, session)
-    if (_t.time() - os.path.getmtime(live) < 60) and not body.get("force"):
+    if (_t.time() - os.path.getmtime(live) < LIVE_WINDOW_S) and not body.get("force"):
         raise ValueError("session looks ACTIVE (modified <60s ago) — "
                          "/exit it in Claude Code first, or pass force")
     return slimmers.apply_session(live, body.get("categories") or [],

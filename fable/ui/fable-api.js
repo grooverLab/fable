@@ -83,10 +83,22 @@
     }).catch(function () { });
   }
 
+  /* USER-INITIATED WORK ONLY — deliberately not every request.
+     This counted ALL traffic at first, which was a design error: the dashboard
+     runs five background pollers (window 20s x6 calls, logs 3s, skills 4s,
+     recent 12s, notifications), so _inflight was almost never zero and the
+     banner sat on screen permanently. "working" that is always true is not a
+     signal, it is furniture — the banner blindness the rest of this codebase
+     is written to avoid — and it kept /api/busy polling every 2s for nothing.
+     The banner exists to answer "why is my click still spinning", so only
+     writes arm it. Background GETs never do. */
   function _enter() {
     _inflight++;
     if (_waitTimer || _dead) return;
     _waitTimer = setTimeout(function () {
+      _waitTimer = null;            // the id is SPENT once it fires; leaving it
+      //                               set made _enter early-return forever and
+      //                               never re-arm after the first show
       if (_inflight > 0) { _waitShow('⏳ working…'); _busyPoll(); _busyTimer = setInterval(_busyPoll, 2000); }
     }, 1200);                       // under this, a spinner is just noise
   }
@@ -130,14 +142,16 @@
     });
   }
 
+  /* NO _enter/_exit here — see the note above _enter. Reads are overwhelmingly
+     background polling, and counting them pinned the wait banner on screen.
+     _guard STAYS: a stopped server has to be detected from ordinary polling,
+     which is the only traffic there is when the page is just sitting open. */
   function get(path, params) {
     var u = new URL(path, location.origin);
     if (params) Object.entries(params).forEach(function (kv) {
       if (kv[1] != null && kv[1] !== '') u.searchParams.set(kv[0], kv[1]);
     });
-    _enter();
-    return _guard(fetch(u).then(function (r) { if (!r.ok) throw 0; return r.json(); }))
-      .finally(function () { _exit(); });
+    return _guard(fetch(u).then(function (r) { if (!r.ok) throw 0; return r.json(); }));
   }
 
   function post(path, body) {
@@ -292,7 +306,16 @@
       // ts: the session's real last_ts (carried in from loadWindow's `sess` entry) — the
       // Prune session-picker's live/cooled badges derive from it (real recency, not a
       // fake i%3 cycle).
+      // Forward the liveness fields. This mapper names its keys explicitly, so
+      // anything not listed is DROPPED - which is precisely how the original
+      // "12m ago · COOLED on a live session" survived a server that was already
+      // returning the right answer. Server-correct plus renderer-correct still
+      // renders wrong when the transport in between quietly loses the field.
       return { name: S.name, id: S.id, ts: S.ts || '', full: full, pruned: pruned, msgs: winDerive(rows),
+               live: !!S.live,
+               seconds_since_modified: (S.seconds_since_modified != null
+                                        ? S.seconds_since_modified : null),
+               cooldown_remaining: S.cooldown_remaining || 0,
                _total: full.reduce(function (a, x) { return a + x[1]; }, 0) };
     }).catch(function () { return null; });
   }
@@ -312,7 +335,17 @@
         if (!sid) return;
         var prev = byId[sid];
         if (prev && !prev._visiting) return;          // already have the owner
+        // live / seconds_since_modified: the FILE's real mtime, stamped per
+        // session by /api/projects. `ts` is the INDEXED timestamp, which only
+        // advances when the Stop hook fires and so lags minutes during a long
+        // turn - deriving the badge from it is what made a session Claude was
+        // writing to read "12m ago · COOLED". Every row needs this, not just
+        // the selected one: per-session analyze cannot answer for a list.
         var e = { id: s.session_id, ts: s.last_ts || '', project: p.project,
+                  live: !!s.live,
+                  seconds_since_modified: (s.seconds_since_modified != null
+                                           ? s.seconds_since_modified : null),
+                  cooldown_remaining: s.cooldown_remaining || 0,
                   title: s.title || sid.slice(0, 8), tokens: s.est_tokens || 0,
                   _visiting: !!s.visiting,
                   name: (p.project + ' · ' + (s.title || sid.slice(0, 8))).slice(0, 42) };

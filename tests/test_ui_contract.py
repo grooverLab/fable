@@ -489,9 +489,22 @@ def test_liveness_uses_file_mtime_not_the_indexed_timestamp():
         "the picker badge must read the instance property, not the later const")
     assert "_pa0.seconds_since_modified" in ui, (
         "the badge must prefer the file's mtime over the indexed timestamp")
-    assert "const msAgo=_mt!=null?_mt:s.ts?Math.max" in ui, (
+    assert "const msAgo=_mt!=null?_mt:(_srv!=null?_srv:" in ui, (
         "computing _mt is not enough - msAgo must actually PREFER it, or the "
         "badge silently falls back to the lagging indexed timestamp")
+
+    # The analyze mtime only covers the SELECTED row. Every OTHER row fell back
+    # to the indexed ts, so switching sessions left the previously-live one
+    # reading "cooled" - the same defect, one row over. /api/projects now stamps
+    # the real mtime on EVERY session, so the badge has a real source per row
+    # and `s.ts` is the last resort rather than the normal case.
+    assert "const _srv=s.seconds_since_modified" in ui, (
+        "non-selected rows have no analyze result; without the per-row mtime "
+        "from /api/projects they silently fall back to the indexed timestamp")
+    assert "msAgo<60000" in ui and "msAgo<300000" not in ui, (
+        "the badge threshold must match LIVE_WINDOW_S on the server (60s); a "
+        "5-minute client threshold called sessions LIVE that the server would "
+        "already slim, and disagreeing thresholds are how the two drift")
     i, j = ui.index("const prSessions="), ui.index("const _pa=(this._pruneAnalyze")
     assert i < j, "prSessions precedes _pa; using _pa there would be a TDZ crash"
 
