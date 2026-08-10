@@ -2609,7 +2609,7 @@ async function loadDashboard(){
           <td style="text-align:right">${p.sessions}</td>
           <td style="text-align:right">${fmt(p.threads)}</td>
           <td style="text-align:right;color:var(--dim)">${fmt(p.tok)}</td>
-          <td style="text-align:right;color:var(--dim)">${p.threads?Math.round(100*p.carded/p.threads):0}%</td></tr>`).join("")}</table></div>
+          <td style="text-align:right;color:var(--dim)" title="carded / cardable (threads at or above the ${f.min_card_tokens||200}-token floor); sub-floor threads are skipped by design and can never be carded">${p.eligible?Math.min(100,Math.round(100*p.carded/p.eligible)):0}%</td></tr>`).join("")}</table></div>
       <div class="genwrap"><b style="color:var(--phos)">fable engine</b>
         <i class="info" data-tip="fable's own activity journal (ops table): every search, recall, prune, surgery, compose and gc is logged locally. Health: index size, write-ahead log, semantic backend, PreCompact hook."></i>
         <div style="display:flex;gap:8px;flex-wrap:wrap;margin:10px 0 8px">

@@ -2984,7 +2984,17 @@ class Component extends DCLogic {
     const ctaMap={telemetry:'see the ledger →',vault:'open the vault →',memory:'browse the cards →'};
     const _st=this._stats||{};
     const hs=[ {label:'API-equivalent value · 14d',value:costsReady?('$'+fmt(this.usd14!=null?this.usd14:this.totalUsd)):NA,accent:C.ember,delta:'',sub:costsReady?'last 14 days':'waiting for /api/costs',nav:'telemetry'},
-      {label:'Card coverage',value:(statsReady&&_st.threads)?(Math.round(100*_st.cards/_st.threads)+'%'):NA,accent:C.gold,delta:'',sub:statsReady?(fmt(_st.cards||0)+' of '+fmt(_st.threads||0)+' carded'):'waiting for /api/stats',nav:'vault'},
+      // Coverage is cards over ELIGIBLE threads, not over every thread. run_cards
+      // skips anything under MIN_CARD_TOKENS (200) — a 40-token exchange has
+      // nothing to summarize — so those threads will NEVER be carded and counting
+      // them as a shortfall invents a backlog that can never be worked off. This
+      // read 83% ("8.6k of 10.3k") while pending_cardable was 0: the corpus was
+      // fully caught up and the tile said it was a sixth short. Same defect the
+      // Backfill panel had; fixing one surface and not sweeping for the other
+      // consumers of the ratio is why it survived here.
+      // Clamped: cards (8,567) can exceed eligible (8,496) because a thread that
+      // was cardable when carded can later fall below the floor.
+      {label:'Card coverage',value:(statsReady&&_st.eligible_threads)?(Math.min(100,Math.round(100*(_st.cards||0)/_st.eligible_threads))+'%'):NA,accent:C.gold,delta:'',sub:statsReady?(fmt(_st.cards||0)+' of '+fmt(_st.eligible_threads||0)+' cardable · '+fmt(_st.below_floor_uncarded||0)+' below floor'):'waiting for /api/stats',nav:'vault'},
       {label:'Records indexed',value:statsReady?fmt(_st.records||0):NA,accent:C.sage,delta:'',sub:statsReady?(fmt(_st.copies||0)+' copies preserved'):'waiting for /api/stats',nav:'memory'} ];
     const heroStats=hs.map(s=>({...s, go:()=>this.nav(s.nav), cta:ctaMap[s.nav]}));
 

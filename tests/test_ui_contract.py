@@ -602,3 +602,36 @@ def test_the_refusal_reason_is_not_swallowed():
     assert "_prD.msg" in block, (
         "the server's refusal reason must be rendered, not replaced with a "
         "generic string")
+
+
+def test_card_coverage_measures_against_cardable_threads():
+    """A ratio whose denominator includes work that will NEVER be done invents a
+    backlog that can never be worked off.
+
+    run_cards skips any thread under MIN_CARD_TOKENS (200) - a 40-token exchange
+    has nothing to summarize - so those threads are never cardable. Measured on
+    the real index: 8,567 cards, 10,260 threads, 8,496 ELIGIBLE, 1,764 below the
+    floor, pending_cardable = 0. Dividing by all threads rendered "83% - 8.6k of
+    10.3k carded" while the corpus was in fact fully caught up.
+
+    This is the SECOND surface with the defect. The Backfill panel's `remaining`
+    and progress bar were fixed first, and the hero tile was missed because that
+    fix went to the reported symptom instead of sweeping every consumer of the
+    ratio. Hence a test rather than another point fix.
+
+    Clamped on purpose: cards can EXCEED eligible (8,567 > 8,496) when a thread
+    that was cardable when carded later falls below the floor, and an
+    un-clamped ratio would print 101%."""
+    ui = open(UI, encoding="utf-8").read()
+    i = ui.index("{label:'Card coverage'")
+    tile = ui[i:i + 420]
+    assert "_st.eligible_threads" in tile, (
+        "coverage must divide by ELIGIBLE threads; dividing by every thread "
+        "counts sub-floor threads that run_cards will never card")
+    assert "100*(_st.cards||0)/_st.threads" not in tile, (
+        "the all-threads denominator is back")
+    assert "Math.min(100," in tile, (
+        "cards can exceed eligible when a carded thread later falls below the "
+        "floor - without the clamp the tile prints over 100%")
+    assert "below floor" in tile, (
+        "the skipped threads must stay visible or the corpus stops adding up")

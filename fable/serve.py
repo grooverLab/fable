@@ -895,6 +895,10 @@ def api_dashboard(db_path, params):
             "cards": carded,
             "card_coverage_pct": min(100.0, round(100 * carded / max(eligible, 1), 1)),
             "eligible_threads": eligible,
+            # Surfaced so the UI can NAME the floor instead of hardcoding 200 in
+            # a tooltip - a copied literal is the drift this constant exists to
+            # prevent, and the number is only meaningful if it is the real one.
+            "min_card_tokens": _floor,
             "terms": conn.execute(
                 "SELECT COUNT(*) FROM terms").fetchone()[0],
             "facts": conn.execute(
@@ -918,17 +922,24 @@ def api_dashboard(db_path, params):
             GROUP BY kind ORDER BY n DESC""")
         ops_recent = _rows(conn, """
             SELECT ts, kind, detail FROM ops ORDER BY id DESC LIMIT 10""")
+        # `eligible` = threads run_cards will EVER card. The rollup's % column
+        # divided carded by ALL threads, so a project full of one-line exchanges
+        # read as permanently behind: sub-floor threads are skipped by design and
+        # can never close the gap. Same defect as the corpus-wide tile ("83% -
+        # 8.6k of 10.3k" while pending_cardable was 0), one granularity down.
         projects_rollup = _rows(conn, """
             SELECT s.project,
                    COUNT(DISTINCT s.session_id) AS sessions,
                    COUNT(t.prompt_id) AS threads,
+                   SUM(CASE WHEN COALESCE(t.est_tokens,0) >= ? THEN 1 ELSE 0 END)
+                       AS eligible,
                    SUM(COALESCE(t.est_tokens,0)) AS tok,
                    SUM(CASE WHEN c.prompt_id IS NULL THEN 0 ELSE 1 END)
                        AS carded
             FROM sessions s
             LEFT JOIN threads t ON t.session_id = s.session_id
             LEFT JOIN cards c ON c.prompt_id = t.prompt_id
-            GROUP BY s.project ORDER BY tok DESC""")
+            GROUP BY s.project ORDER BY tok DESC""", (_floor,))
         try:
             from fable.embeddings import backend as _emb_backend
             emb = _emb_backend() or "off"
