@@ -102,6 +102,28 @@ def api_stats(db_path, params):
             "SELECT COALESCE(SUM(size),0) FROM files").fetchone()[0]
         out["card_types"] = dict(conn.execute(
             "SELECT type, COUNT(*) FROM cards GROUP BY type").fetchall())
+        # Cardable backlog, WITH the token floor run_cards actually applies.
+        # Without these the Backfill panel could only subtract cards from
+        # threads, and reported "1.7K remaining" on a corpus where the number
+        # of threads that will EVER be carded was ZERO: all 1,765 sit below the
+        # floor and are skipped by design. A permanent phantom backlog on a
+        # carder that is fully caught up. api_dashboard already computed this
+        # correctly; /api/stats, which is what the panel reads, did not.
+        from fable.cards import MIN_CARD_TOKENS
+        out["min_card_tokens"] = MIN_CARD_TOKENS
+        out["eligible_threads"] = conn.execute(
+            "SELECT COUNT(*) FROM threads WHERE COALESCE(est_tokens,0) >= ?",
+            (MIN_CARD_TOKENS,)).fetchone()[0]
+        out["pending_cardable"] = conn.execute(
+            "SELECT COUNT(*) FROM threads t "
+            "LEFT JOIN cards c ON c.prompt_id = t.prompt_id "
+            "WHERE c.prompt_id IS NULL AND COALESCE(t.est_tokens,0) >= ?",
+            (MIN_CARD_TOKENS,)).fetchone()[0]
+        out["below_floor_uncarded"] = conn.execute(
+            "SELECT COUNT(*) FROM threads t "
+            "LEFT JOIN cards c ON c.prompt_id = t.prompt_id "
+            "WHERE c.prompt_id IS NULL AND COALESCE(t.est_tokens,0) < ?",
+            (MIN_CARD_TOKENS,)).fetchone()[0]
         from fable.cards import FREE_ROTATION
         fm = (FREE_ROTATION or [""])[0].split("/")[-1].replace(":free", "")
         out["free_model"] = (fm + " (free rotation)") if fm else "free rotation"
@@ -818,9 +840,10 @@ def api_dashboard(db_path, params):
                    SUM(est_tokens) AS tok
             FROM threads WHERE first_ts IS NOT NULL
             GROUP BY day ORDER BY day""")
-        eligible = conn.execute(
-            "SELECT COUNT(*) FROM threads WHERE est_tokens >= 200"
-        ).fetchone()[0]
+        from fable.cards import MIN_CARD_TOKENS as _floor
+        eligible = conn.execute(          # the floor, from its one definition —
+            "SELECT COUNT(*) FROM threads WHERE COALESCE(est_tokens,0) >= ?",
+            (_floor,)).fetchone()[0]      # a copied 200 drifts the day it moves
         carded = conn.execute("SELECT COUNT(*) FROM cards").fetchone()[0]
         fable = {
             "records": conn.execute(
@@ -1909,17 +1932,32 @@ def api_notifications(db_path, params):
                 action="open-backfill")
     except Exception:
         pass
+    # Disk. The vault dir may not exist yet (fresh install, or a CI checkout),
+    # and disk_usage RAISES on a missing path — so this whole check used to
+    # vanish from the feed rather than report. A health check that silently
+    # omits itself when the thing it guards is new is the failure mode this
+    # feed exists to end: you would get no low-disk warning at all, and nothing
+    # would say why. Walk up to the first parent that exists instead.
     try:
         import shutil as _sh
         from fable.paths import vault_dir as _vd
-        free_gb = _sh.disk_usage(_vd()).free / 1e9
+        probe = os.path.abspath(_vd())
+        while probe and not os.path.exists(probe):
+            parent = os.path.dirname(probe)
+            if parent == probe:
+                break
+            probe = parent
+        free_gb = _sh.disk_usage(probe).free / 1e9
         health.append({"name": "disk", "ok": free_gb >= 2,
                        "detail": "%.1f GB free" % free_gb})
         if free_gb < 2:
             add("disk", "error", "Low disk for the vault",
                 "%.1f GB free" % free_gb)
-    except Exception:
-        pass
+    except Exception as e:
+        # Still report SOMETHING. Reaching here means the probe itself broke,
+        # which the user needs to know more than they need a clean panel.
+        health.append({"name": "disk", "ok": False,
+                       "detail": "could not measure: %s" % str(e)[:60]})
 
     # ── recorded events (history) ─────────────────────────────────────────
     events, newest = [], since

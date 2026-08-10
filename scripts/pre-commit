@@ -59,10 +59,41 @@ fi
 
 # 3 ── fast tests. Excludes the mock-server suites (test_cards ~2min) — those are
 # a pre-push / CI concern. Skipped entirely when no python changed.
+#
+# THE EXIT CODE IS CAPTURED BEFORE THE PIPE. It used to read
+#
+#     "$PY" -m pytest ... 2>&1 | tail -3
+#     fi
+#     echo "pre-commit: ok"
+#
+# so $? was tail's status (always 0), nothing tested it, and "ok" printed
+# unconditionally. This gate had never once blocked a commit: it ran the suite,
+# printed "1 failed", and let the commit through. That is why CI could go red on
+# 2026-07-30 and stay red for eleven days while every commit passed locally.
+# A check that cannot fail is not a check.
+#
+# It also runs only DETERMINISTIC tests. The suites excluded below read the
+# live index (paths.default_db()) or the running server, both of which the
+# carder, discover loop and hook are writing while you commit. Four separate
+# false failures were observed on 2026-08-10 from exactly that. A gate that
+# fires at random gets disabled - which is what happened here - so the only
+# gate worth having is one whose red always means something. Those suites still
+# run in CI and in a manual full-suite pass.
 if [ -n "$PYF" ]; then
-  PYTHONPATH="$ROOT" "$PY" -m pytest tests/ -q -x \
-    --ignore=tests/test_cards.py \
-    -p no:cacheprovider 2>&1 | tail -3
+  out=$(PYTHONPATH="$ROOT" "$PY" -m pytest tests/ -q -x \
+        --ignore=tests/test_cards.py \
+        --ignore=tests/test_api_field_contract.py \
+        --ignore=tests/test_api_recall_parity.py \
+        --ignore=tests/test_api_files_parity.py \
+        --ignore=tests/test_api_skills_parity.py \
+        -p no:cacheprovider 2>&1)
+  rc=$?
+  printf '%s\n' "$out" | tail -3
+  if [ "$rc" -ne 0 ]; then
+    echo "pre-commit: TESTS FAILED (exit $rc) — commit refused."
+    echo "  run: .venv/bin/python -m pytest tests/ -q   (or --no-verify to override)"
+    exit 1
+  fi
 fi
 
 echo "pre-commit: ok"

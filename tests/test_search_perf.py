@@ -5,8 +5,12 @@ vector arm returned [] on every query for hours because an Ollama 500 was
 caught as URLError and swallowed. Neither failed, logged, or showed anything.
 """
 import unittest
+from pathlib import Path
 
 from fable.recall import _fts_query
+
+DC = (Path(__file__).resolve().parent.parent / "fable" / "ui" /
+      "Fable Recall Modular.dc.html")
 
 
 class TestStopwordQueries(unittest.TestCase):
@@ -192,8 +196,7 @@ class TestCarderFailureIsVisible(unittest.TestCase):
             self.assertIn(k, live, "the UI reads live.%s" % k)
 
     def test_the_status_bar_shows_a_failing_carder(self):
-        ui = open("/Users/anoopgrover/Desktop/Trading/01_Algos/00/fable/fable/"
-                  "ui/Fable Recall Modular.dc.html", encoding="utf-8").read()
+        ui = open(DC, encoding="utf-8").read()
         self.assertIn("cdFailing", ui)
         self.assertIn("carding FAILING", ui,
                       "a failing carder rendered as 'live carding'")
@@ -277,8 +280,7 @@ class TestNotificationCentre(unittest.TestCase):
             shutil.rmtree(d, ignore_errors=True)
 
     def test_the_bell_lives_in_the_bottom_bar_and_polls_itself(self):
-        ui = open("/Users/anoopgrover/Desktop/Trading/01_Algos/00/fable/fable/"
-                  "ui/Fable Recall Modular.dc.html", encoding="utf-8").read()
+        ui = open(DC, encoding="utf-8").read()
         self.assertIn("noteToggle", ui)
         self.assertIn("this._noteTimer=setInterval", ui,
                       "notifications must arrive on their own")

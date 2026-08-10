@@ -27,8 +27,16 @@ SKIPS, LOUDLY
 import json
 import urllib.error
 import urllib.request
+from pathlib import Path
 
 import pytest
+
+# Repo-relative, NOT an absolute path. Three tests opened
+# /Users/anoopgrover/... directly, so they could only ever pass on one laptop -
+# CI failed on FileNotFoundError from 2026-07-30 onward while the same tests
+# were green locally, which is the worst shape for a check to have.
+DC = (Path(__file__).resolve().parent.parent / "fable" / "ui" /
+      "Fable Recall Modular.dc.html")
 
 BASE = "http://127.0.0.1:8765"
 
@@ -118,8 +126,7 @@ def test_undo_contract_is_ok_not_error():
     src = inspect.getsource(receipts.undo)
     assert '"ok"' in src, "receipts.undo no longer returns an 'ok' field"
     assert '"reason"' in src, "receipts.undo no longer returns a 'reason' field"
-    ui = open("/Users/anoopgrover/Desktop/Trading/01_Algos/00/fable/fable/ui/"
-              "Fable Recall Modular.dc.html", encoding="utf-8").read()
+    ui = open(DC, encoding="utf-8").read()
     assert "x.ok!==true" in ui.replace(" ", ""), (
         "the undo handler must test ok, not error - "
         "checking r.error shows success for a refused undo")

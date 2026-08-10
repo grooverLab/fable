@@ -1287,6 +1287,7 @@ input,button,textarea,select{font-family:inherit}
         <div style="display:grid;grid-template-columns:1.3fr 1fr;gap:24px;align-items:start">
           <div class="flcard" style="border:1px solid var(--fc-border-soft);border-radius:10px;padding:18px 20px">
             <div style="display:flex;align-items:baseline;justify-content:space-between;margin-bottom:14px"><div class="kick">Job queue</div><div style="display:flex;gap:6px"><sc-for list="{{ bfProvOpts }}" as="p" hint-placeholder-count="3"><button onClick="{{ p.go }}" class="lnk" style="{{ p.style }}">{{ p.l }}</button></sc-for></div></div>
+            <sc-if value="{{ bfQueueEmpty }}" hint-placeholder-val="{{ false }}"><div class="mono" style="font-size:11px;color:var(--fc-faint);padding:6px 0">nothing queued — new threads are carded by the live worker as you work</div></sc-if>
             <sc-for list="{{ bfQueue }}" as="q" hint-placeholder-count="4">
               <div style="display:flex;align-items:center;gap:12px;padding:11px 0;border-bottom:1px solid var(--fc-surface-2)">
                 <span class="mono" style="font-size:11.5px;color:var(--fc-ink-2);flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">{{ q.label }}</span>
@@ -1305,6 +1306,7 @@ input,button,textarea,select{font-family:inherit}
             </div>
             <div class="flcard" style="border:1px solid var(--fc-border-soft);border-radius:10px;padding:18px 20px">
               <div class="kick" style="margin-bottom:10px">Recent re-cards</div>
+              <sc-if value="{{ bfRecardEmpty }}" hint-placeholder-val="{{ false }}"><div class="mono" style="font-size:11px;color:var(--fc-faint);padding:6px 0">no re-card since this server started — that record lives in memory, not the index</div></sc-if>
               <sc-for list="{{ bfRecard }}" as="r" hint-placeholder-count="3">
                 <div style="display:flex;align-items:baseline;gap:10px;padding:7px 0;border-bottom:1px solid var(--fc-surface-2)">
                   <span class="mono" style="font-size:11px;color:var(--fc-gold);flex:none">⟳</span>
@@ -3697,7 +3699,19 @@ class Component extends DCLogic {
     const bfStateColor=!bfLive?C.faint:(bfPaused?C.gold:C.sage);
     const bfStt=this._stats||{};
     const bfCards=bfStt.cards||bf.generated||0, bfThreads=bfStt.threads||bf.total||0;
-    const bfPct=(bfThreads?Math.min(100,bfCards/bfThreads*100):0).toFixed(1);
+    // "remaining" must use the SAME token floor run_cards applies. Subtracting
+    // cards from threads counted 1,765 threads that will never be carded (all
+    // below the floor, skipped by design) and showed a permanent 1.7K backlog
+    // on a carder that was fully caught up. pending_cardable is the real
+    // number; below_floor is reported separately so the corpus still adds up
+    // rather than the difference silently vanishing.
+    const bfCardable=bfStt.pending_cardable, bfBelowFloor=bfStt.below_floor_uncarded||0;
+    const bfEligible=bfStt.eligible_threads||0;
+    const bfRemaining=(bfCardable!=null)?bfCardable:Math.max(0,bfThreads-bfCards);
+    // Percent against ELIGIBLE threads. Against all threads it read 83%%
+    // forever, because the 1,765 below the floor can never be carded.
+    const bfDenom=bfEligible||bfThreads;
+    const bfPct=(bfDenom?Math.min(100,bfCards/bfDenom*100):0).toFixed(1);
     const bfBarStyle=`height:100%;width:${bfPct}%;background:${bfStateColor};border-radius:6px;transition:width .4s`;
     const bfJobs=bf.jobs||[];
     const bfRunJob=bfJobs.find(j=>j.status==='running');
@@ -3738,7 +3752,10 @@ class Component extends DCLogic {
     const bfQueue=bfPending.map(j=>({ label:j.label||('job '+j.id), prov:j.provider||'', n:(j.total||0), dequeue:()=>bfDo('/api/cards/job',{id:j.id,action:'cancel'},'ok',
       r=>r.ok?('✕ removed '+(j.label||'job')+' from queue'):('⚠ '+(r.reason||'could not remove it'))) }));
     const bfQThreads=bfPending.reduce((s,j)=>s+(j.total||0),0);
-    const bfStats=[ {label:'carded',value:fmt(bfCards),color:C.sage},{label:'remaining',value:fmt(Math.max(0,bfThreads-bfCards)),color:C.gold},{label:'queued jobs',value:String(bfPending.length),color:C.ink},{label:'queued threads',value:fmt(bfQThreads),color:C.ink} ];
+    const bfStats=[ {label:'carded',value:fmt(bfCards),color:C.sage},
+      {label:'remaining',value:fmt(bfRemaining),color:bfRemaining?C.gold:C.sage},
+      {label:'below floor',value:fmt(bfBelowFloor),color:C.faint||C.ink},
+      {label:'queued jobs',value:String(bfPending.length),color:C.ink},{label:'queued threads',value:fmt(bfQThreads),color:C.ink} ];
     const ch=this._cardHealth||{};
     const chAtt=ch.attempts||0, chOk=ch.ok||0, chFail=Math.max(0,chAtt-chOk);
     // ch.attempts/ok are now a WINDOW (default 7d), not a lifetime total. The
@@ -4768,7 +4785,7 @@ class Component extends DCLogic {
       bfText:bfLive?(bfPaused?('paused · '+bfPct+'%'):(bfPct+'% carded')):'idle',
       bfPct:bfPct,
       cardTip:'Live carding worker (independent) · '+(bfLive?(bfPaused?'paused':'running'):'idle')+' — click to open Backfill',
-      bfTip:'Backfill / card generation · '+(bfLive?(bfPct+'% done, '+fmt(Math.max(0,bfThreads-bfCards))+' threads remaining'):'idle')+' — click to manage',
+      bfTip:'Backfill / card generation · '+(bfLive?(bfPct+'% done, '+fmt(bfRemaining)+' threads remaining'):'idle')+' — click to manage',
       statsTip:'Corpus totals: vault size · turns · threads · sessions · cards — click to open Telemetry',
       clockTip:'Local time · indexer heartbeat (live)',
       activeTip:'Current section',
@@ -4826,6 +4843,7 @@ class Component extends DCLogic {
       extOn, extOnBg, extOnLeft, saveExternalize, extLine,
       mcpOn, mcpOnBg, mcpOnLeft, saveHttpMcp, mcpLine,
       bfState, bfStateColor, bfPct, bfBarStyle, bfCurrent, bfQueue, bfControls, bfStats, bfHealth, bfHealthBar, bfRecard, bfProvOpts,
+      bfQueueEmpty:!bfQueue.length, bfRecardEmpty:!bfRecard.length,
       vVault:st.view==='vault', vTimetravel:st.view==='timetravel', vLoom:st.view==='loom', vBackfill:st.view==='backfill',
       wallBars, wallLineX, wallReady, tickerReady, benchGauges, liveMetrics, metricCards, wallProj, wallProjThreads, projHoverOn, projHoverOff, calCells, calMonthsCount, calSub, calTip, calTipClear, winFull, winPruned, winLegend, winFullPct, winPrunedPct,
       winSessName, winReclaim, winDots, winPrev, winNext, winPrune, winTip, winTipClear, projTicker, activityFeed2,

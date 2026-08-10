@@ -813,7 +813,17 @@ def threads_with_rules(db_path: str):
         conn.close()
 
 
-def run_cards(db_path: str, limit: int = 0, min_tokens: int = 200,
+MIN_CARD_TOKENS = 200
+# The floor below which a thread is never carded — there is nothing to
+# summarise in a 40-token exchange. It was a bare default in run_cards's
+# signature, so anything else wanting to know "how much is left to card" had to
+# guess. /api/stats did not, and reported threads-minus-cards: 1,765 uncarded
+# threads on a corpus where the number that will EVER be carded is ZERO. The
+# panel showed a permanent 1.7K backlog while the carder was fully caught up.
+# One definition, both readers.
+
+
+def run_cards(db_path: str, limit: int = 0, min_tokens: int = MIN_CARD_TOKENS,
               model=None, on_progress=None, dry_run: bool = False,
               thread_retries: int = 3, backoff_schedule=RUN_BACKOFFS,
               abort_after: int = ABORT_AFTER_CONSECUTIVE,
