@@ -702,8 +702,17 @@
          keeps full labels, carries n.pid for the detail panel, and derives per-node
          project from the real project edges. One fetch, at the point of use. */
       tryGet('/api/backfill', null, function (b) { c._backfill = b; }),
-      tryGet('/api/settings', null, function (cfg) { c._settings = cfg; }),
-      tryGet('/api/proxy', null, function (px) { c._proxy = px; }),
+      // _settingsReady / _proxyReady: a REAL answer landed. _fetch above swallows
+      // both an {error:...} body and a network failure, so without these flags the
+      // Settings page silently fell back to renderVals' preview literals and
+      // rendered an unreachable proxy daemon as "running" in green, auto-prune as
+      // ON at 80%, externalise as ON, and a full storage layout - every one of them
+      // indistinguishable from a measured value. Same pattern as _statsReady.
+      // NOTE: c._settings itself is deliberately left alone. The carder-model
+      // write-back and the Rules similarity slider both read it; the flag is a
+      // sibling so their behaviour is unchanged.
+      tryGet('/api/settings', null, function (cfg) { c._settings = cfg; c._settingsReady = true; }),
+      tryGet('/api/proxy', null, function (px) { c._proxy = px; c._proxyReady = true; }),
       tryGet('/api/mute', null, function (m) { c._mute = m; }),
       // vector-arm health. It failed silently for hours (ollama 500 caught
       // as URLError -> []), so the dashboard must SAY when search is
@@ -755,9 +764,28 @@
          the seed's family order, colours and p so build()'s shape is untouched. The
          real per-tag count rides along on _counts for a later full-corpus count read. */
       tryGet('/api/tags', null, function (d) {
-        var bf = d && d.by_family, tags = 0;
-        if (bf && typeof bf === 'object') Object.keys(bf).forEach(function (f) { tags += (bf[f] && bf[f].length) || 0; });
-        c._tagstats = { tags: tags, tagged: (d && d.tagged_threads) || 0 };
+        var bf = d && d.by_family, ftot = (d && d.family_totals) || null, tags = 0;
+        // TRUE distinct-value count. Summing by_family LENGTHS counts only the
+        // top-40 slice api_tags returns per family (measured: 317) rather than the
+        // corpus (3,691, via family_totals — which this response already carries and
+        // nothing read). by_family stays the fallback for an older server.
+        if (ftot && typeof ftot === 'object') Object.keys(ftot).forEach(function (f) { tags += ftot[f] || 0; });
+        else if (bf && typeof bf === 'object') Object.keys(bf).forEach(function (f) { tags += (bf[f] && bf[f].length) || 0; });
+        // busiest family and the single most-used tag, corpus-wide, off the same
+        // response — the Tags page computed both from the recent-200 card slice.
+        var busiest = null, busiestN = -1;
+        if (ftot && typeof ftot === 'object') Object.keys(ftot).forEach(function (f) {
+          if ((ftot[f] || 0) > busiestN) { busiestN = ftot[f] || 0; busiest = f; } });
+        var topTag = null, topN = -1;
+        if (bf && typeof bf === 'object') Object.keys(bf).forEach(function (f) {
+          (bf[f] || []).forEach(function (x) {
+            if ((x.n || 0) > topN) { topN = x.n || 0; topTag = f + ':' + x.value; } }); });
+        c._tagstats = { tags: tags, tagged: (d && d.tagged_threads) || 0,
+                        // null, NOT 0, when the server does not send it — so the UI
+                        // renders "—" instead of asserting an unmeasured zero.
+                        instances: (d && d.tag_instances != null) ? d.tag_instances : null,
+                        families: ftot ? Object.keys(ftot).length : ((bf && Object.keys(bf).length) || 0),
+                        busiest: busiest, topTag: topTag };
         if (bf && typeof bf === 'object') {                 // Triage promoted pile + known vocab ← real by_family
           var promoted = [];
           Object.keys(bf).forEach(function (f) { (bf[f] || []).forEach(function (x) { promoted.push({ family: f, value: x.value, threads: x.n }); }); });

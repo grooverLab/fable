@@ -995,6 +995,19 @@ input,button,textarea,select{font-family:inherit}
           </sc-for>
         </div>
 
+        <!-- ══ READY GATE · everything below is cfg ← /api/settings ══
+             renderVals' cfg literal is a PREVIEW default, not measurement, and
+             hydrate swallows a failed fetch — so an unreachable backend used to
+             paint provider dots, storage paths and every toggle as if measured.
+             Appearance above stays outside the gate: it is pure client state. -->
+        <sc-if value="{{ !setReady }}" hint-placeholder-val="{{ false }}">
+          <div style="border:1px dashed var(--fc-border);border-radius:11px;padding:34px 20px;text-align:center;margin-bottom:14px">
+            <div class="serif" style="font-size:20px;font-style:italic;color:var(--fc-faint)">reading your configuration from /api/settings…</div>
+            <div class="mono" style="font-size:10px;color:var(--fc-faintest);margin-top:7px">nothing below is shown until the real answer lands</div>
+          </div>
+        </sc-if>
+        <sc-if value="{{ setReady }}" hint-placeholder-val="{{ true }}">
+
         <!-- 1 · provider API keys -->
         <div style="border:1px solid var(--fc-border-soft);border-radius:11px;padding:17px 18px;margin-bottom:14px">
           <div class="serif" style="font-size:18px;color:var(--fc-ink)">Provider API keys</div>
@@ -1059,8 +1072,17 @@ input,button,textarea,select{font-family:inherit}
           </div>
           <div class="mono" style="font-size:10px;color:var(--fc-faint);margin-top:8px">{{ cmFetchedLine }}</div>
         </div>
+        </sc-if>
 
-        <!-- 2 · claude code agent (proxy) -->
+        <!-- 2 · claude code agent (proxy) — its own gate: this card reads px ←
+             /api/proxy, a DIFFERENT endpoint from cfg. Gating it on setReady would
+             let a settings-ok / proxy-down pair keep asserting "daemon running". -->
+        <sc-if value="{{ !pxReady }}" hint-placeholder-val="{{ false }}">
+          <div style="border:1px dashed var(--fc-border);border-radius:11px;padding:26px 18px;margin-bottom:14px">
+            <div class="mono" style="font-size:11px;color:var(--fc-faint)">reading the proxy state from /api/proxy… (the daemon status is not known yet)</div>
+          </div>
+        </sc-if>
+        <sc-if value="{{ pxReady }}" hint-placeholder-val="{{ true }}">
         <div style="border:1px solid var(--fc-border-soft);border-radius:11px;padding:17px 18px;margin-bottom:14px">
           <div class="serif" style="font-size:18px;color:var(--fc-ink)">Claude Code agent <span class="mono" style="font-size:11px;color:var(--fc-faint)">· proxy</span></div>
           <div class="mono" style="font-size:10px;color:var(--fc-faint);margin-top:4px">routes the claude CLI through fable's local proxy — lean system prompt, fable tools promoted, memory protocol injected; subscription billing kept. off = pristine standard claude.</div>
@@ -1079,8 +1101,10 @@ input,button,textarea,select{font-family:inherit}
             <span class="mono" style="font-size:10px;color:var(--fc-faint);flex:1;min-width:0">blocks Claude Code's hidden security-monitor Opus calls (proxy emits a local ALLOW) — kills the monitor token burn</span>
           </div>
         </div>
+        </sc-if>
 
-        <!-- 2b · mute (run cold) -->
+        <!-- 2b · mute (run cold) — reads this._mute (/api/mute), not cfg, so it
+             stays outside the settings gate and keeps working while cfg loads. -->
         <div style="border:1px solid var(--fc-border-soft);border-radius:11px;padding:17px 18px;margin-bottom:14px">
           <div class="serif" style="font-size:18px;color:var(--fc-ink)">Run cold <span class="mono" style="font-size:11px;color:var(--fc-faint)">· mute recall</span></div>
           <div class="mono" style="font-size:10px;color:var(--fc-faint);margin-top:4px">stops fable injecting memory and refuses its recall tools - for an unbiased evaluation or a clean-room run. capture keeps going: muted work is still recorded verbatim and searchable after. sub-agents share this switch (they never receive injected memory anyway).</div>
@@ -1142,6 +1166,16 @@ input,button,textarea,select{font-family:inherit}
             <button onClick="{{ addFact }}" class="lnk mono" style="flex:none;background:var(--fc-ember);color:var(--fc-on-accent);border:none;border-radius:6px;padding:0 16px;font-weight:600;font-size:12px;cursor:pointer">remember</button>
           </div>
         </div>
+
+        <!-- ══ READY GATE (part 2) · storage + every cfg-backed toggle below ══
+             Split from part 1 because the mute / semantic-search / facts cards in
+             between read their own endpoints and must stay live while cfg loads. -->
+        <sc-if value="{{ !setReady }}" hint-placeholder-val="{{ false }}">
+          <div style="border:1px dashed var(--fc-border);border-radius:11px;padding:26px 18px;margin-bottom:14px">
+            <div class="mono" style="font-size:11px;color:var(--fc-faint)">storage paths and the auto-prune / re-card / externalise / HTTP-MCP switches load with /api/settings…</div>
+          </div>
+        </sc-if>
+        <sc-if value="{{ setReady }}" hint-placeholder-val="{{ true }}">
 
         <!-- 4 · storage -->
         <div style="border:1px solid var(--fc-border-soft);border-radius:11px;padding:17px 18px;margin-bottom:14px">
@@ -1212,6 +1246,7 @@ input,button,textarea,select{font-family:inherit}
           </div>
           <div class="mono" style="font-size:10px;color:var(--fc-faint);margin-top:11px">{{ mcpLine }}</div>
         </div>
+        </sc-if>
       </div>
     </sc-if>
 
@@ -1889,7 +1924,7 @@ input,button,textarea,select{font-family:inherit}
     <!-- ══ RULES ══ -->
     <sc-if value="{{ vRules }}" hint-placeholder-val="{{ true }}">
       <div style="padding:34px 44px 60px;max-width:920px">
-        <div class="kick">Section 14 · rules</div>
+        <div class="kick">Section 13 · rules</div>
         <div class="serif" style="font-size:clamp(34px,4.2vw,50px);line-height:.96;margin:4px 0 6px">Standing <span style="font-style:italic;color:var(--fc-ember)">rules</span>.</div>
         <div class="mono" style="font-size:12px;color:var(--fc-muted2);margin-bottom:18px">directives mined from your repeated corrections. A rule earns its place by recurring across sessions — keep it and fable injects it every session.</div>
 
@@ -2152,6 +2187,19 @@ input,button,textarea,select{font-family:inherit}
               <span onClick="{{ prClear }}" class="lnk mono" style="font-size:10px;color:var(--fc-faint);cursor:pointer">clear</span>
               <button onClick="{{ prApply }}" class="lnk mono" style="flex:none;background:var(--fc-ember);color:var(--fc-on-accent);border:none;border-radius:8px;padding:11px 18px;font-size:12px;font-weight:600;cursor:pointer" style-hover="filter:brightness(1.08)">⚗ Slim ticked categories</button>
             </div>
+              <!-- COMPLETION RECEIPT. A 2.6s toast was the ONLY signal that a
+                   destructive multi-second operation had finished, and it took
+                   the outcome with it when it faded. Worse, a REFUSAL (the evict
+                   gate declining to slim a live session) surfaced as a generic
+                   "internal error" and vanished just as fast, so a prune that
+                   deliberately did nothing looked identical to one that worked.
+                   This persists until the next run. -->
+              <sc-if value="{{ prDone }}" hint-placeholder-val="{{ true }}">
+                <div style="margin-top:14px;padding:12px 14px;border-radius:8px;border:1px solid {{ prDoneBorder }};background:{{ prDoneBg }}">
+                  <div class="mono" style="font-size:11px;letter-spacing:.08em;color:{{ prDoneColor }}">{{ prDoneTitle }}</div>
+                  <div class="mono" style="font-size:11px;color:var(--fc-faint);margin-top:5px;line-height:1.5">{{ prDoneDetail }}</div>
+                </div>
+              </sc-if>
 
             <!-- DEEP PRUNE. The whole-file operation. Kept visually separate and
                  second because it is the blunt instrument: it stubs EVERY tool
@@ -3311,19 +3359,31 @@ class Component extends DCLogic {
     const tagPickChips=tagPick.map(k=>({ label:k, color:domColorOf(k), remove:()=>this.setState({tagPick:toggleArr(tagPick,k)}) }));
     const tagTip=st.tagTip, tagTipClear=()=>this.setState({tagTip:null});
     // metrics (above the graph)
-    const uniqTags=new Set(this.threads.flatMap(t=>t.tags)).size;
-    const totalInst=this.threads.reduce((s,t)=>s+t.tags.length,0);
-    const freqAll={}; this.threads.forEach(t=>t.tags.forEach(tg=>freqAll[tg]=(freqAll[tg]||0)+1));
-    const topTag=Object.entries(freqAll).sort((a,b)=>b[1]-a[1])[0];
-    const bktCounts=tagDomains.map(d=>[d.key,this.threads.filter(t=>inDom(t,d.key)).length]).sort((a,b)=>b[1]-a[1]);
+    // CORPUS-WIDE, from /api/tags via _tagstats — NOT from this.threads.
+    // this.threads is /api/cards?limit=200, the 200 most recent cards, and every
+    // tile here was computed from it under a heading that reads "Every thread is
+    // auto-classified across a fixed set of taxonomy buckets". Measured against
+    // the live index at the time of the fix:
+    //     unique tags     200  vs      3,691   (5%)
+    //     tag instances 1,403  vs     73,494   (1.9%)
+    //     avg / thread    7.0  vs        8.9
+    // Overview's own "tags" card already read _tagstats, so the two pages
+    // disagreed about the same quantity. The strip was also the last ungated
+    // surface on this page — it drew before /api/tags landed. Every tile now
+    // reads NA until the real answer is in, and `tag instances` stays NA on a
+    // server too old to send tag_instances rather than asserting a wrong number.
+    const _tg=this._tagstats||null;
+    const tagStatsReady=!!(tagsReady&&_tg);
+    const tgInst=(_tg&&_tg.instances!=null)?_tg.instances:null;
+    const tgTagged=(_tg&&_tg.tagged)||0;
     const bigF='font-size:clamp(22px,2.1vw,32px)', wordF='font-size:clamp(14px,1.25vw,19px)';
     const tagMetric=[
-      {label:'buckets',value:tagDomains.length,color:C.ember,vf:bigF},
-      {label:'unique tags',value:uniqTags,color:C.gold,vf:bigF},
-      {label:'tag instances',value:totalInst,color:C.sage,vf:bigF},
-      {label:'avg / thread',value:(totalInst/this.threads.length).toFixed(1),color:C.ink,vf:bigF},
-      {label:'busiest bucket',value:(bktCounts[0]||['-'])[0],color:C.ember,vf:wordF},
-      {label:'top tag',value:topTag?topTag[0].split(':')[1]:'—',color:C.gold,vf:wordF},
+      {label:'buckets',value:tagStatsReady?String(_tg.families||tagDomains.length):NA,color:C.ember,vf:bigF},
+      {label:'unique tags',value:tagStatsReady?fmt(_tg.tags||0):NA,color:C.gold,vf:bigF},
+      {label:'tag instances',value:tgInst!=null?fmt(tgInst):NA,color:C.sage,vf:bigF},
+      {label:'avg / thread',value:(tgInst!=null&&tgTagged)?(tgInst/tgTagged).toFixed(1):NA,color:C.ink,vf:bigF},
+      {label:'busiest bucket',value:(tagStatsReady&&_tg.busiest)?_tg.busiest:NA,color:C.ember,vf:wordF},
+      {label:'top tag',value:(tagStatsReady&&_tg.topTag)?String(_tg.topTag).split(':').slice(1).join(':'):NA,color:C.gold,vf:wordF},
     ];
     // manual filters
     const tagType=st.tagType||'all';
@@ -3378,7 +3438,27 @@ class Component extends DCLogic {
     // settings
     // ── SETTINGS · faithful mirror of the real dashboard /api/settings + /api/proxy + /api/facts surface ──
     //   GET  /api/settings  → cfg  ·  GET /api/proxy → px  ·  GET /api/facts → facts
-    //   demo defaults below render the preview; hydrate() overrides them from the live backend.
+    //
+    // READY GATES. The object literals below are PREVIEW DEFAULTS so this file still
+    // renders standalone — they are NOT measurement. hydrate's _fetch swallows both an
+    // {error:...} body and a network failure, so on a dead backend they used to render
+    // as if measured: `daemon running` in sage green for a proxy that is not up, the
+    // proxy ON at port 8787, auto-prune ON at 80%, externalise ON, three provider dots
+    // and a complete ~/.fable storage layout. Settings was the ONLY one of the 17 views
+    // with no gate at all. Same pattern as statsReady/rulesReady/skillsReady above: the
+    // RENDER is gated, never the computation, so nothing downstream changes shape.
+    // `this._settings` is untouched on purpose — saveCarderModel writes back into it and
+    // the Rules page reads rule_defrag_sim off it, and neither should change behaviour.
+    // "Ready" must mean a USABLE answer, not merely a parsed one. _fetch treats any
+    // JSON without an `error` key as success, so an empty `{}` body set _settings={}
+    // — truthy, so the `|| {preview}` fallback was skipped — and the very next line
+    // read cfg.providers.openrouter off undefined and threw straight out of
+    // renderVals. That is a WHITE PAGE for the entire dashboard, not just Settings.
+    // api_settings always returns providers + storage, so requiring providers
+    // accepts every real answer and rejects a truncated one. The reads below are
+    // ALSO defended, so no shape can throw even if this gate is ever loosened.
+    const setReady = !!this._settingsReady && !!(this._settings && this._settings.providers);
+    const pxReady = !!this._proxyReady && !!this._proxy;
     const cfg = this._settings || { providers:{openrouter:true,anthropic:false,'claude-cli':true}, openrouter_key:false, anthropic_key:false,
       storage:{home:'~/.fable', db:'~/.fable/fable.db', vault:'~/.fable/vault', checkpoints:'~/.fable/checkpoints', config:'~/.fable/config.json', backup_roots:['~/Library/Application Support/fable/legacy']},
       env_path:'~/.fable/.env', autoprune_enabled:true, autoprune_pct:80, recard_mode:false, externalize_enabled:true, http_mcp:false };
@@ -3389,7 +3469,13 @@ class Component extends DCLogic {
 
     // 1 · provider API keys
     const provDot = ok => ok ? C.sage : C.ember;
-    const orDot=provDot(!!cfg.providers.openrouter), anDot=provDot(!!cfg.providers.anthropic), cliDot=provDot(!!cfg.providers['claude-cli']);
+    // `cfg.providers` unguarded threw out of renderVals - and a throw here takes
+    // the WHOLE dashboard down, not this card - whenever /api/settings answered
+    // with a body that parsed but carried no providers key. setReady now rejects
+    // that shape; this stays defensive so the crash cannot come back by a
+    // different route.
+    const _prov = cfg.providers || {};
+    const orDot=provDot(!!_prov.openrouter), anDot=provDot(!!_prov.anthropic), cliDot=provDot(!!_prov['claude-cli']);
     const setOrVal = sv('openrouter_key',''), setAnVal = sv('anthropic_key','');
     const setOrPlaceholder = cfg.openrouter_key===false ? 'sk-or-v1-…' : 'saved: '+cfg.openrouter_key;
     const setAnPlaceholder = cfg.anthropic_key===false ? 'sk-ant-…' : 'saved: '+cfg.anthropic_key;
@@ -3671,9 +3757,14 @@ class Component extends DCLogic {
     const selectProj=(p)=>this.setState({selProj:p,selProjUser:true});
     const projHoverOn=()=>{this._projHover=true;}, projHoverOff=()=>{this._projHover=false;};
     // metric cards (below the wall) — each with a data-seeded kline
-    const uniqTagsN=(this._tagstats&&this._tagstats.tags)||new Set(this.threads.flatMap(t=>t.tags)).size;
+    // _tagstats is corpus-wide (/api/tags). The old `|| new Set(this.threads…)`
+    // fallback silently substituted a count over the recent-200 card slice, which
+    // rendered exactly like the real figure — say NA instead until it lands.
+    // (`totalTagInst` used to sit here computing the same recent-200 tag-instance
+    // count; nothing read it, and the honest corpus figure now lives in
+    // _tagstats.instances, so it is gone rather than left as a trap.)
+    const uniqTagsN=(this._tagstats&&this._tagstats.tags!=null)?fmt(this._tagstats.tags):NA;
     const insightsN=(this._stats&&this._stats.card_types&&this._stats.card_types.insight)||this.threads.filter(t=>t.type==='insight').length;
-    const totalTagInst=this.threads.reduce((s,t)=>s+t.tags.length,0);
     const tagsProc=(this._tagstats&&this._tagstats.tagged)||0;
     const projListO=(this._projects&&this._projects.length)?this._projects.map(p=>p.project):[...new Set(this.threads.map(t=>t.project))];
     const mDefs=[
@@ -4477,17 +4568,45 @@ class Component extends DCLogic {
     const rcEmpty=!!this._receiptsReady&&this._receiptsReady!=='loading'&&!rcRows.length;
     const prArmed=!prLive;
     const prClear=()=>this.setState({pruneSel:[]});
+    // The receipt survives the toast. A refusal is reported AS a refusal with its
+    // reason, because a prune that deliberately did nothing and one that worked
+    // used to look identical once the 2.6s toast faded.
+    const _prD=st.prDone||null;
+    const prDone=!!_prD;
+    const prDoneOk=!!(_prD&&_prD.ok);
+    const prDoneTitle=!_prD?'':(_prD.ok
+      ? '\u2713 SLIM COMPLETE \u00b7 '+fmt(_prD.blocks||0)+' BLOCKS \u00b7 '+_prD.secs+'s'
+      : '\u26a0 NOT SLIMMED \u00b7 NOTHING WAS CHANGED');
+    const prDoneDetail=!_prD?'':(_prD.ok
+      ? (_prD.cats+' categor'+(_prD.cats===1?'y':'ies')+' stubbed. Every removed block is byte-identical in the full-fat vault and stays recallable'
+         +(_prD.reindexed?' \u00b7 index refreshed':'')+'.')
+      : (String(_prD.msg||'').slice(0,240)
+         +' \u2014 the transcript is untouched. A live session cannot be slimmed until its newest turns are in the vault.'));
+    const prDoneColor=prDoneOk?'var(--fc-sage)':'var(--fc-ember)';
+    const prDoneBorder=prDoneOk?'rgba(var(--fc-sage-rgb),.45)':'rgba(var(--fc-ember-rgb),.45)';
+    const prDoneBg=prDoneOk?'rgba(var(--fc-sage-rgb),.07)':'rgba(var(--fc-ember-rgb),.07)';
     const prApply=()=>{ if(!prS||!prS.id){ this.toast('no session selected'); return; } if(prLive){ this.toast('⏳ '+prProj+' is live — /exit the session to arm slimming'); return; } const keys=[...prSel]; if(!keys.length){ this.toast('tick a category to reclaim first'); return; }
       if(!this.confirmDestructive('Slim '+keys.length+' category group(s) in this live transcript?\n\nThe full-fat vault is synced first, so every slimmed block stays recallable.'))return;
       this.toast('sealing → slimming → reindexing…');
       // REAL per-category slim on the SELECTED session_id (not the display name) via
       // /api/prune/slim (surgical, vault-sealed) — NOT /api/prune/apply (whole-file). Await
       // the real result; never an optimistic toast. Re-analyse after so the page reflects it.
+      const t0=Date.now();
       this.apiPost('/api/prune/slim',{session:prS.id,confirm:true,categories:keys}).then(r=>{
-        if(!r||r.error){ this.toast('⚠ '+((r&&r.error)||'slim failed — try again')); return; }
+        const secs=((Date.now()-t0)/1000).toFixed(1);
+        if(!r||r.error){
+          // A REFUSAL is not a crash. The evict gate declines to slim records it
+          // cannot prove are backed up - normal on a live session - but it showed
+          // as a generic error that faded in 2.6s, indistinguishable from success.
+          this.setState({prDone:{ok:false, msg:(r&&r.error)||'slim failed', secs:secs}});
+          this.toast('⚠ '+((r&&r.error)||'slim failed — try again')); return;
+        }
         this._pruneAnalyze=null; const A=window.Fable&&window.Fable.api; if(A&&A.loadPruneAnalyze)A.loadPruneAnalyze(this,prS.id);
+        this.setState({prDone:{ok:true, blocks:(r.blocks_slimmed!=null?r.blocks_slimmed:0),
+                               cats:keys.length, secs:secs, reindexed:!!r.reindexed}});
         this.toast('✓ slimmed '+fmt(r.blocks_slimmed!=null?r.blocks_slimmed:0)+' blocks · full-fat vault synced · fully recoverable');
-      }).catch(()=>this.toast('⚠ slim failed — try again')); };
+      }).catch(()=>{ this.setState({prDone:{ok:false,msg:'the request never completed',secs:((Date.now()-t0)/1000).toFixed(1)}});
+                     this.toast('⚠ slim failed — try again'); }); };
 
     // DEEP PRUNE — the whole-file operation V1 has and V2 was missing entirely.
     // /api/prune/slim only removes the ticked categories (measured here: ~0.5 MB);
@@ -4618,6 +4737,7 @@ class Component extends DCLogic {
       heroStats, spendTotal:costsReady?('$'+fmt(this.totalUsd)):NA, stream, modelLegend,
       dayAxis:[((this.daily[0]||{}).label)||NA, ((this.daily[this.daily.length-1]||{}).label)||NA], spendCurve,
       statsReady, costsReady, rulesReady, skillsReady, factsReady, providersReady, providersEmpty, dropsReady, winReady,
+      setReady, pxReady,
       theme:st.theme, themeLabel:(this.THEMES().find(x=>x[0]===st.theme)||['','Theme'])[1], themeShort:(this.THEMES().find(x=>x[0]===st.theme)||['','Theme'])[1].replace(' · ',' '), themeOptions:this.THEMES().map(([k,l])=>({key:k,label:l,sel:st.theme===k,go:()=>this.setTheme(k),chipStyle:`display:flex;align-items:center;gap:8px;background:var(--fc-surface-2);border:1px solid ${st.theme===k?'var(--fc-ember)':'var(--fc-border)'};border-radius:9px;padding:8px 13px;cursor:pointer;font-size:11px;color:${st.theme===k?'var(--fc-ember)':'var(--fc-ink)'}`})), cycleTheme:()=>this.cycleTheme(), setTheme:(e)=>this.setTheme(e&&e.target?e.target.value:e),
       recentThreads, goRecall:()=>this.nav('recall'), projOverview,
       tlLanes, tlTicks, tlLabels, tlNowX, TLW, tlH, tlAxisY, tlLabelY, tlClock, tlTip, tlTipClear,
@@ -4659,7 +4779,8 @@ class Component extends DCLogic {
       vTriage:st.view==='triage', triMetrics, triStreams, triHasFilter, triFilterLabel, triFilterAll, triDecided, triEmpty, triProgDash, triProgStr, triThresh, onTriThresh, triAutoPromote, triRows, triAboveCount, dialSize, dcx, dcy, dialMaxN, dialWedges, dialSpokes, dialLabels, dialRings, dialDots, dialGateR, dialSignalMidR, dialSignalW, dialKnobX, dialKnobY, dialReadout, dialStats, gateDrag:(e)=>this.gateDrag(e), triTip, triTipClear, triShowGate, triShowPromoted, triShowDropped, promotedRows, vocabRows, promotedFreshHas, discardedRows, discardedEmpty, dropPileCount,
       vRules:st.view==='rules', rulesMetrics, rulesSim, onRulesSim, mergeDupes, reclusterRules, rulesTabs, rulesRows, rulesEmpty, rulesEmptyMsg, rulesField, rfFront, rfXticks, rfYticks, rfZoneX, rfZoneY,
       vSkills:st.view==='skills', skillsMetrics, skillsTabs, skillsRows, skillsEmpty, skillsEmptyMsg, skillsDetect,
-      vPrune:st.view==='prune', prSessions, prQ, onPrQ, prClearQ, prSearching, prHits, prHasHits, prSearchEmpty, prShowRecent, prSearchLine, prLoadFailed, prProj, prLabel, prLive, prCooldownSec, prArmed, prCats, prTotalStr, prApply, prDeep, prStripImages, prToggleStrip, prPlanReady, prPlanTok, prPlanPct, prPlanTotal, prPlanBar, prPlanDetail, rcRows, rcEmpty, prClear, prSelBands, prKeepBands, prKeptBand, prReclaimH, prHasSel, prWaterLabel, prFullStr, prAfterStr, prFullPct, prAfterPct, prReclaimPct
+      vPrune:st.view==='prune', prDone, prDoneOk, prDoneTitle, prDoneDetail,
+      prDoneColor, prDoneBorder, prDoneBg, prSessions, prQ, onPrQ, prClearQ, prSearching, prHits, prHasHits, prSearchEmpty, prShowRecent, prSearchLine, prLoadFailed, prProj, prLabel, prLive, prCooldownSec, prArmed, prCats, prTotalStr, prApply, prDeep, prStripImages, prToggleStrip, prPlanReady, prPlanTok, prPlanPct, prPlanTotal, prPlanBar, prPlanDetail, rcRows, rcEmpty, prClear, prSelBands, prKeepBands, prKeptBand, prReclaimH, prHasSel, prWaterLabel, prFullStr, prAfterStr, prFullPct, prAfterPct, prReclaimPct
     };
   }
 }

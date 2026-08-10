@@ -446,21 +446,64 @@ def file_diff(versions: List[dict], a: int, b: int) -> List[str]:
 
 _EDITED_CACHE: dict = {}  # db_path -> (record_count, {path: n})
 
+# Set in `meta` only when the backfill has walked the WHOLE vault. Emptiness is
+# NOT a usable readiness test: the moment the indexer starts writing touch rows,
+# the table is non-empty but covers only records indexed since — serving that
+# would silently report a handful of files instead of thousands. So the fast
+# path stays off until this flag says coverage is complete, and until then
+# behaviour is byte-for-byte what it was before the table existed.
+_TOUCHES_READY = "file_touches_backfilled"
 
-def edited_files(db_path: str) -> dict:
-    """Files Claude actually touched — from the `file_path`/`path` arg of
-    Edit/Write/MultiEdit/Read tool_use, NOT regex-scraped from prose. (The
-    prose path-extractor in terms.py pulls `myvix.rs` and code spans like
-    fable_files("vix.rs") out of discussion; those are not files.) Returns
-    {path: touch_count}. Memoized by record count: the full-vault scan runs
-    once, then repeat calls are instant until new records are indexed."""
+
+def _touches_from_table(conn):
+    """{path: n} from the materialized table, or None if it isn't authoritative
+    yet (no flag → caller falls back to the legacy scan).
+
+    Joined to `records` on purpose: reconcile forgets records whose last copy
+    vanished, and an orphaned touch row would keep inflating that file's count
+    forever. The join makes the aggregate self-correcting instead of depending
+    on every delete path remembering to cascade."""
+    try:
+        row = conn.execute("SELECT value FROM meta WHERE key = ?",
+                           (_TOUCHES_READY,)).fetchone()
+        if not row or row[0] != "1":
+            return None
+        return {p: n for p, n in conn.execute(
+            "SELECT ft.path, SUM(ft.n) FROM file_touches ft "
+            "JOIN records r ON r.uuid = ft.uuid GROUP BY ft.path")}
+    except Exception:
+        return None            # any schema surprise → the old path still works
+
+
+def ensure_file_touches(db_path: str) -> dict:
+    """Backfill once, then never again. The pass costs ~20s on a mature archive,
+    so re-running it on every serve start would trade one slow endpoint for a
+    slow boot. Returns {"skipped": True} when the table is already authoritative."""
+    try:
+        conn = fdb.connect(db_path)
+        try:
+            row = conn.execute("SELECT value FROM meta WHERE key = ?",
+                               (_TOUCHES_READY,)).fetchone()
+        finally:
+            conn.close()
+        if row and row[0] == "1":
+            return {"skipped": True}
+        return backfill_file_touches(db_path)
+    except Exception as e:
+        return {"error": repr(e)[:200]}
+
+
+def _touch_candidate_rows(db_path: str):
+    """Records that MIGHT name a file: (uuid, vault_path, offset, length).
+
+    This is the expensive query — `ft.content LIKE '%Edit%'` forces a full scan
+    of the FTS virtual table (LIKE cannot use a full-text index; only MATCH can),
+    and `block_kinds LIKE '%tool_use%'` is a second unindexable leading wildcard.
+    ~1.8s / 68k rows on a 438k-record archive. It runs once during the backfill
+    and then never again; the fast path reads the materialized table instead."""
     conn = fdb.connect(db_path)
     try:
-        nrec = conn.execute("SELECT COUNT(*) FROM records").fetchone()[0]
-        cached = _EDITED_CACHE.get(db_path)
-        if cached and cached[0] == nrec:
-            return cached[1]
-        rows = conn.execute(
+        return conn.execute(
             "SELECT DISTINCT r.uuid, f.path, r.offset, r.length "
             "FROM records r JOIN files f ON f.id = r.file_id "
             "JOIN fts ft ON ft.uuid = r.uuid "
@@ -469,6 +512,17 @@ def edited_files(db_path: str) -> dict:
         ).fetchall()
     finally:
         conn.close()
+
+
+def _legacy_edited_scan(db_path: str, want_rows: bool = False):
+    """The pre-table derivation, kept verbatim: it is BOTH the fallback for an
+    index that has not been backfilled and the source the backfill replays, so
+    the materialized answer is by construction the same answer.
+
+    Returns ({path: n}, rows) — rows only when asked for, since the caller that
+    wants them (the backfill) needs the spans and the caller that doesn't
+    shouldn't hold 68k tuples alive."""
+    rows = _touch_candidate_rows(db_path)
     tools = set(EDIT_TOOLS) | {"Read"}
     counts: dict = {}
     for _uuid, fpath, offset, length in rows:
@@ -488,6 +542,93 @@ def edited_files(db_path: str) -> dict:
                 fp = inp.get("file_path") or inp.get("path")
                 if fp and isinstance(fp, str):
                     counts[fp] = counts.get(fp, 0) + 1
+    return counts, (rows if want_rows else [])
+
+
+def backfill_file_touches(db_path: str, chunk: int = 500,
+                          progress=None) -> dict:
+    """Populate file_touches for records indexed before the table existed, then
+    mark it authoritative. Idempotent — safe to re-run, and re-running is how you
+    repair the table if it is ever suspected wrong.
+
+    Writes in small chunks with a commit between: one bulk transaction over a
+    438k-record archive would hold the single writer lock for the whole pass and
+    starve the hooks, which run inside Claude Code's 30s budget."""
+    from fable.indexer import scan_file_touches
+    # NOT _legacy_edited_scan: that reads and parses every span to build its
+    # {path: n} answer, and this loop then reads and parses all of them AGAIN.
+    # The backfill only needs the candidate spans, so take those and parse once.
+    rows = _touch_candidate_rows(db_path)
+    conn = fdb.connect(db_path)
+    written = 0
+    paths = set()
+    try:
+        batch = []
+        for uuid, fpath, offset, length in rows:
+            try:
+                obj = json.loads(read_span(fpath, offset, length)
+                                 .decode("utf-8", "surrogateescape"))
+            except (OSError, ValueError):
+                continue
+            per = {}
+            for fp, tool in scan_file_touches(obj):
+                per[(fp, tool)] = per.get((fp, tool), 0) + 1
+            for (fp, tool), n in per.items():
+                batch.append((uuid, fp, tool, n))
+                paths.add(fp)
+            if len(batch) >= chunk:
+                conn.executemany(
+                    "INSERT INTO file_touches(uuid, path, tool, n) "
+                    "VALUES(?,?,?,?) ON CONFLICT(uuid, path, tool) "
+                    "DO UPDATE SET n=excluded.n", batch)
+                conn.commit()
+                written += len(batch)
+                if progress:
+                    progress(written)
+                batch = []
+        if batch:
+            conn.executemany(
+                "INSERT INTO file_touches(uuid, path, tool, n) VALUES(?,?,?,?) "
+                "ON CONFLICT(uuid, path, tool) DO UPDATE SET n=excluded.n",
+                batch)
+            written += len(batch)
+        conn.execute("INSERT INTO meta(key, value) VALUES(?, '1') "
+                     "ON CONFLICT(key) DO UPDATE SET value='1'",
+                     (_TOUCHES_READY,))
+        conn.commit()
+    finally:
+        conn.close()
+    return {"records_scanned": len(rows), "touch_rows": written,
+            "files": len(paths)}
+
+
+def edited_files(db_path: str) -> dict:
+    """Files Claude actually touched — from the `file_path`/`path` arg of
+    Edit/Write/MultiEdit/Read tool_use, NOT regex-scraped from prose. (The
+    prose path-extractor in terms.py pulls `myvix.rs` and code spans like
+    fable_files("vix.rs") out of discussion; those are not files.) Returns
+    {path: touch_count}.
+
+    Served from the `file_touches` table, which the indexer fills from the same
+    parsed record it already reads. The legacy scan below is the fallback for an
+    index predating that table (and the backfill's own source): it costs a full
+    FTS scan — `content LIKE '%Edit%'` cannot use a full-text index — plus a
+    seek+read+json.loads of every matching span, measured at 6.8s on a 438k-record
+    archive. Worse, its memo keyed on COUNT(*) FROM records, which changes on
+    every indexed turn, so it went cold precisely while someone was working.
+    Reads no longer depend on that memo at all."""
+    conn = fdb.connect(db_path)
+    try:
+        fast = _touches_from_table(conn)
+        if fast is not None:
+            return fast
+        nrec = conn.execute("SELECT COUNT(*) FROM records").fetchone()[0]
+    finally:
+        conn.close()
+    cached = _EDITED_CACHE.get(db_path)
+    if cached and cached[0] == nrec:
+        return cached[1]
+    counts, _rows = _legacy_edited_scan(db_path)
     _EDITED_CACHE[db_path] = (nrec, counts)
     return counts
 

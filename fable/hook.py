@@ -186,37 +186,72 @@ def _last_assistant_text(transcript):
 
 
 def _protocol_gate_notice(db_path):
-    """Proactive primer for the Claude Memory Protocol. When enabled, remind the
-    model each turn to FOLLOW the protocol — a qualitative directive only. It
-    deliberately reveals NO enforcement mechanics (no density formula, thresholds,
-    or rejection consequence): exposing the bar invites tagging to the minimum and
-    turns genuine externalisation into a number-hitting game. The model should
-    externalise richly because that is the practice, not to clear a known gate."""
+    """Proactive primer for the Claude Memory Protocol — and now the ONLY place
+    the protocol is enforced.
+
+    It states the density rule WITH the real numbers. The previous notice
+    deliberately withheld them ("externalise richly") on the theory that exposing
+    the bar invites tagging to the minimum. That backfired: an adjective is not
+    calibratable, so the first draft was a coin flip, and a Stop-hook counter then
+    blocked the turn and forced a full regeneration of an answer the user had
+    ALREADY been shown. Two complete replies, double the tokens, every time the
+    coin landed wrong. Withholding the number never removed the incentive to
+    minimise either — under a hidden bar the safe play is to over-tag every turn,
+    which is precisely the number-hitting game it meant to prevent.
+
+    So: state the bar, ask for substance over count, and never block. The numbers
+    come from the SAME config keys _protocol_shortfall measures against, which is
+    what stops the stated bar and the measured bar from drifting apart."""
     from fable import paths
     cfg = paths.load_config()
     if not cfg.get("protocol_gate"):
         return ""
+    per = max(120, int(cfg.get("protocol_gate_chars_per_link", 300)))
+    floor = int(cfg.get("protocol_gate_min", 3))
     return (
         '<memory-protocol active="true">\n'
-        "Follow the Claude Memory Protocol to the letter this turn. Think out loud "
-        "in your prose: state your intent, the decision and what you rejected, your "
-        "assumptions, and what you found — your text is the only record future "
-        "sessions can read. Tag the real entities as you write with [[wikilinks]]: "
-        "[[Operatives]] (base-form verbs), [[Targets]] (full project-relative file "
-        "paths), [[Concepts]] (domain terms, error types). Reuse one tag for one "
-        "thing; never tag inside code or on common words. Externalise genuinely and "
-        "throughout — not as an afterthought.\n"
+        "Follow the Claude Memory Protocol this turn.\n"
+        "1. THINK OUT LOUD — state your intent, the decision, what you REJECTED "
+        "and why, your assumptions, and what you found. Your prose is the only "
+        "record future sessions can read: thinking blocks are not persisted and "
+        "tool results get pruned. This half matters most — it is what gets "
+        "indexed and what later sessions actually retrieve.\n"
+        "2. TAG the real entities as you write: [[Operatives]] (base-form verbs "
+        "— [[index]], [[prune]]), [[Targets]] (full project-relative paths — "
+        "[[fable/hook.py]]), [[Concepts]] (domain terms, error types — "
+        "[[CompactionGate]], [[StaleIndexError]]). Reuse one tag per thing; "
+        "never tag inside code or on common words.\n"
+        f"DENSITY: about 1 DISTINCT tag per {per} characters of prose, minimum "
+        f"{floor} — so a ~{per * 7}-character answer wants ~7. Tags are counted "
+        "DISTINCT and case-insensitively (repeats add nothing), fenced and "
+        "inline code are excluded, and markdown links do NOT count — only "
+        "[[double brackets]] do. Replies under 400 characters are exempt.\n"
+        "Tag what the turn is genuinely ABOUT. Padding the count with ceremonial "
+        "tags is worse than undershooting: the graph this protocol feeds is the "
+        "thing that gets polluted, and nothing downstream can tell a real entity "
+        "from filler.\n"
         "</memory-protocol>")
 
 
-def _protocol_gate(db_path, transcript):
-    """Claude Memory Protocol enforcement. If enabled and the final assistant
-    message is SUBSTANTIVE, require [[wikilink]] DENSITY scaled to its length — not
-    mere presence (one tag in a long answer defeats the indexing). DISTINCT tags
-    are counted (repetition can't game it), and fenced/inline code is excluded
-    (prose only — the protocol tags prose, never code). Returns a block reason, or
-    None to allow. Tunable: protocol_gate_chars_per_link (default 300, lower =
-    stricter), protocol_gate_min (default 3)."""
+def _protocol_shortfall(db_path, transcript):
+    """MEASURE [[wikilink]] density on the last assistant turn. Returns a short
+    "got/need" string when it lands under target, else None.
+
+    Measurement only — this used to return a Stop-hook BLOCK reason. That was the
+    wrong place to enforce from: Stop fires after the reply has already streamed
+    to the user, so a block cannot un-print anything. It could only ever buy a
+    rewrite, and the user paid for two full answers to receive one. The bar now
+    ships up-front in _protocol_gate_notice; this records whether the model
+    cleared it, so protocol_gate_chars_per_link can be tuned — or the protocol
+    dropped — on evidence instead of guesswork. That evidence matters here: the
+    0.05%-compliance finding that made fable derive terms deterministically
+    (see fable/terms.py) was measured with NO notice at all, so a notice that
+    states its numbers is an untested condition, not a re-run of a settled one.
+
+    DISTINCT tags are counted (repetition can't inflate it) and fenced/inline
+    code is excluded — the protocol tags prose, never code. Tunable:
+    protocol_gate_chars_per_link (default 300, lower = stricter),
+    protocol_gate_min (default 3)."""
     from fable import paths
     cfg = paths.load_config()
     if not cfg.get("protocol_gate") or not transcript:
@@ -232,11 +267,7 @@ def _protocol_gate(db_path, transcript):
     need = max(int(cfg.get("protocol_gate_min", 3)), len(prose) // per)
     if distinct >= need:
         return None
-    return ("⛔ Claude Memory Protocol: %d distinct [[wikilink]](s) across ~%d chars "
-            "of prose — this length needs ≥%d. Presence isn't enough: tag the actual "
-            "entities — [[Operatives]] (base-form verbs), [[Targets]] (full file "
-            "paths), [[Concepts]] (domain terms / error types) — across your intent, "
-            "decisions, findings and files, then finish." % (distinct, len(prose), need))
+    return "%d/%d distinct tags · %d chars prose" % (distinct, need, len(prose))
 
 
 def _auto_prune(db_path: str, payload: dict):
@@ -1044,11 +1075,20 @@ def run_hook(db_path: str, payload: dict) -> dict:
                 except Exception:
                     pass
         if (event == "Stop" and not payload.get("stop_hook_active")
-                and not _muted(session)):   # muted: never BLOCK the turn either
-            try:                          # protocol gate — opt-in, 1× per turn
-                blk = _protocol_gate(db_path, transcript)
-                if blk:
-                    return {"block_stop": blk, "event": event}
+                and not _muted(session)):   # muted: no protocol pressure at all
+            # OBSERVE the protocol, never BLOCK on it. This branch used to return
+            # block_stop, which re-ran the entire turn — but the reply had already
+            # been streamed to the user, so the block could not un-print it. The
+            # only possible outcome was a second full answer: the user paid twice
+            # to receive one. The bar is stated up-front in the UserPromptSubmit
+            # notice now; all this does is record whether it was met.
+            try:
+                short = _protocol_shortfall(db_path, transcript)
+                if short:
+                    from fable import logs
+                    logs.log_event(db_path, "protocol", "debug",
+                                   "density below target", short,
+                                   session=session)
             except Exception:
                 pass
         return {"ok": True, "event": event}
@@ -1335,9 +1375,11 @@ def cmd_hook(args) -> int:
                 "hookEventName": "PreToolUse",
                 "permissionDecision": "deny",
                 "permissionDecisionReason": result["deny"]}}))
-        elif result.get("block_stop"):
-            print(json.dumps({"decision": "block",
-                              "reason": result["block_stop"]}))
+        # NOTE: no {"decision": "block"} branch. Nothing in run_hook returns one
+        # any more, and it must stay that way for Stop: the reply is already on
+        # the user's screen by then, so blocking cannot retract it - it only buys
+        # a second full answer at double the cost. Enforcement belongs in the
+        # UserPromptSubmit notice, BEFORE the model writes.
         elif result.get("inject"):
             print(json.dumps({"hookSpecificOutput": {
                 "hookEventName": result.get("event", "SessionStart"),

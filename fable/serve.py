@@ -12,17 +12,25 @@ from urllib.parse import urlparse, parse_qs
 
 from fable import db as fdb
 from fable.recall import CHARS_PER_TOKEN
+from fable.api._common import _rows
+# ── recall + graph lives in fable/api/recall.py ──────────────────────
+# Extracted verbatim (AST-identical bodies, 26 parity tests against the real
+# index). serve.py keeps the ROUTE TABLE and imports the handlers; it no
+# longer owns their implementation. Imported here (not just above the route
+# registrations, unlike fable/api/files.py) because api_search, api_thread,
+# api_context, api_facets and api_graph are wired via the ROUTES = {...}
+# dict LITERAL below, which binds them by bare name at definition time —
+# only api_timeline is wired via a later scattered ROUTES[...]-assignment.
+# The import has to be resolved before that literal runs.
+from fable.api.recall import (             # noqa: E402
+    api_search, api_facets, api_thread, api_context, api_timeline, api_graph,
+    _GRAPH_CACHE,
+)
 
 DASHBOARD = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                          "dashboard.html")
 UI_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ui")
 UI_ENTRY = "Fable Recall Modular.dc.html"
-
-
-def _rows(conn, sql, args=()):
-    cur = conn.execute(sql, args)
-    cols = [d[0] for d in cur.description]
-    return [dict(zip(cols, r)) for r in cur.fetchall()]
 
 
 # Short-TTL memo for the COUNT(*)-heavy read endpoints (stats / projects /
@@ -34,15 +42,29 @@ def _rows(conn, sql, args=()):
 # serves another's data; the returned object is the SAME shape as an uncached
 # call (a cache miss still computes it fresh), so no JSON response shape changes.
 _COUNT_TTL = 20.0                      # seconds; a read-only dashboard tolerates
+# api_stats is eight unfiltered COUNT(*)s over records/copies/terms/... — ~1.7M
+# rows on a mature archive, and SQLite has no O(1) count, so the cost grows with
+# the corpus forever. At the 20s TTL the dashboard re-paid that scan three times
+# a minute. Corpus totals move slowly and are displayed as approximate figures,
+# so a longer TTL costs nothing a user can perceive. Rejected the alternative
+# (keeping counts in `meta`, maintained by the indexer): any write path that
+# forgot to update them would show a wrong number with no way to notice.
+_STATS_TTL = 300.0
+# api_tags is NOT in this list: a TTL memo only changes how OFTEN a read pays a
+# growing cost. Its analytics are materialized off the read path instead — see
+# refresh_tag_analytics.
 _STATS_CACHE = {}                      # () -> (t, data)
 _PROJECTS_CACHE = {}                   # days -> (t, data)
 _DASHBOARD_CACHE = {}                  # (project, session) -> (t, data)
-_GRAPH_CACHE = {"key": None, "data": None}   # params+freshness -> payload
+# _GRAPH_CACHE lives in fable/api/recall.py now (imported above with
+# api_graph) — it is touched ONLY inside api_graph, so it moved with it.
 
 
-def _cache_get(store, key, now):
+def _cache_get(store, key, now, ttl=None):
+    """ttl defaults to _COUNT_TTL so every existing caller is unchanged; pass one
+    explicitly for a store whose data tolerates being staler."""
     hit = store.get(key)
-    if hit and now - hit[0] < _COUNT_TTL:
+    if hit and now - hit[0] < (_COUNT_TTL if ttl is None else ttl):
         return hit[1]
     return None
 
@@ -57,7 +79,7 @@ def _cache_put(store, key, now, data):
 def api_stats(db_path, params):
     import time as _t
     now = _t.time()
-    cached = _cache_get(_STATS_CACHE, (), now)
+    cached = _cache_get(_STATS_CACHE, (), now, _STATS_TTL)
     if cached is not None:
         return cached
     conn = fdb.connect(db_path)
@@ -188,21 +210,6 @@ def api_projects(db_path, params):
         conn.close()
 
 
-def api_search(db_path, params):
-    from fable.recall import search
-    one = lambda k: (params.get(k) or [None])[0]
-    # since/until were supported by search() but never forwarded here, so a
-    # date-scoped recall was impossible over HTTP — which is why the dashboard's
-    # "click a day to recall" fell back to a text filter and matched nothing.
-    return search(db_path, one("q") or "",
-                  operative=one("op"), target=one("target"),
-                  limit=int(one("n") or 25),
-                  sort=one("sort") or "relevance",
-                  kind=one("kind"), model=one("model"),
-                  project=one("project"), session=one("session"),
-                  tag=one("tag"), since=one("since"), until=one("until"))
-
-
 def api_threads(db_path, params):
     session = (params.get("session") or [None])[0]
     conn = fdb.connect(db_path)
@@ -232,103 +239,165 @@ def api_threads(db_path, params):
         conn.close()
 
 
-def api_facets(db_path, params):
-    """Distinct values for the filter dropdowns, optionally project-scoped."""
-    project = (params.get("project") or [None])[0]
+# Bumped when the payload SHAPE changes, so a stored blob from an older build is
+# never served against newer UI expectations. Same role as _TERMS_VERSION in
+# fable/terms.py — row counts alone cannot detect a code change.
+_TAG_ANALYTICS_VERSION = 1
+
+
+def _tag_analytics_fingerprint(conn):
+    """A cheap signature of everything _compute_tag_analytics reads: thread_tags
+    for all four sections, plus threads/sessions for the by_project join.
+
+    Modelled on _terms_fingerprint. COUNT alone would miss a delete-then-insert
+    that nets to the same total, so MAX(rowid) rides along — thread_tags is a
+    normal rowid table (its PRIMARY KEY is not WITHOUT ROWID), so it has one."""
+    row = conn.execute(
+        "SELECT (SELECT COUNT(*) FROM thread_tags),"
+        " (SELECT MAX(rowid) FROM thread_tags),"
+        " (SELECT COUNT(*) FROM threads), (SELECT COUNT(*) FROM sessions)"
+    ).fetchone()
+    return json.dumps([_TAG_ANALYTICS_VERSION] + list(row))
+
+
+def refresh_tag_analytics(db_path, force=False):
+    """Materialize the tag analytics into `meta`, off the read path.
+
+    This is the root-cause fix for /api/tags: the analytics were DERIVED ON READ
+    (three self-joins over thread_tags plus a GROUP BY whose top-40 cut happens
+    in Python after aggregating the whole table), so every reader paid a cost
+    that grows with the corpus. A TTL memo only changed how often that was paid.
+    Now the derivation happens here — on the _discover_loop tick, where nothing
+    is waiting — and readers do a single SELECT.
+
+    Skipped when the fingerprint is unchanged, so the common tick is ~free."""
     conn = fdb.connect(db_path)
     try:
-        scope_sql, scope_args = "", []
-        if project:
-            scope_sql = (" AND session_id IN (SELECT session_id FROM "
-                         "sessions WHERE project LIKE ?)")
-            scope_args = [f"%{project}%"]
-        models = set()
-        for (csv,) in conn.execute(
-                "SELECT DISTINCT models FROM threads WHERE models IS NOT "
-                "NULL" + scope_sql, scope_args):
-            models.update(m.strip() for m in csv.split(",") if m.strip())
-        projects = [r[0] for r in conn.execute(
-            "SELECT DISTINCT project FROM sessions WHERE project IS NOT NULL "
-            "ORDER BY project")]
-        op_sql = ("SELECT term FROM terms WHERE kind='operative' ")
-        if project:
-            op_sql += ("AND prompt_id IN (SELECT prompt_id FROM threads "
-                       "WHERE 1=1" + scope_sql + ") ")
-        op_sql += "GROUP BY term ORDER BY SUM(count) DESC LIMIT 30"
-        operatives = [r[0] for r in conn.execute(op_sql, scope_args)]
-        tag_sql = "SELECT family, value FROM thread_tags WHERE 1=1 "
-        if project:
-            tag_sql += ("AND prompt_id IN (SELECT prompt_id FROM threads "
-                        "WHERE 1=1" + scope_sql + ") ")
-        tag_sql += "GROUP BY family, value ORDER BY COUNT(*) DESC LIMIT 60"
-        tags = [f"{f}:{v}" for f, v in conn.execute(tag_sql, scope_args)]
-        return {"models": sorted(models), "projects": projects,
-                "operatives": operatives, "tags": tags}
+        fp = _tag_analytics_fingerprint(conn)
+        if not force:
+            prev = conn.execute(
+                "SELECT value FROM meta WHERE key='tag_analytics_fingerprint'"
+            ).fetchone()
+            if prev and prev[0] == fp:
+                return {"skipped": True}
+        out = _compute_tag_analytics(conn)
+        _store_tag_analytics(conn, fp, out)
+        return {"refreshed": True, "tagged_threads": out["tagged_threads"]}
     finally:
         conn.close()
+
+
+def _store_tag_analytics(conn, fp, out):
+    """Payload and fingerprint in ONE transaction: a blob stamped with a
+    fingerprint it does not match would be worse than no blob at all."""
+    conn.execute("INSERT OR REPLACE INTO meta(key, value) "
+                 "VALUES('tag_analytics', ?)", (json.dumps(out),))
+    conn.execute("INSERT OR REPLACE INTO meta(key, value) "
+                 "VALUES('tag_analytics_fingerprint', ?)", (fp,))
+    conn.commit()
 
 
 def api_tags(db_path, params):
-    """Tag analytics over thread_tags — all LIVE queries, no warehouse:
-    value distribution per family, cross-family co-occurrence (semantic
-    clusters), tag x outcome, and tag x project."""
-    SEM = ("topic", "technology", "pattern", "intent", "context", "entity")
+    """Tag analytics over thread_tags — value distribution per family,
+    cross-family co-occurrence (semantic clusters), tag x outcome, tag x project.
+
+    Reads the materialized blob refresh_tag_analytics wrote. The inline compute
+    below fires ONCE, on an index that has never been refreshed — without it a
+    fresh install would show an empty Tags page until the first background tick.
+    After that, this endpoint never computes.
+
+    The blob is served whatever its fingerprint says: staleness is bounded by the
+    refresh cadence (~5 min) and tag analytics is a slow-moving overview, whereas
+    recomputing on mismatch would put the full cost back on the reader every time
+    the carder writes a tag — which, in active use, is constantly."""
     conn = fdb.connect(db_path)
     try:
-        # 1) value distribution per family (top 40 each) + true per-family totals
-        #    so the UI can show "top 40 of N" honestly instead of a silent cap.
-        by_family = {}
-        family_totals = {}
-        for fam, val, n in conn.execute(
-                "SELECT family, value, COUNT(DISTINCT prompt_id) n "
-                "FROM thread_tags GROUP BY family, value "
-                "ORDER BY family, n DESC"):
-            family_totals[fam] = family_totals.get(fam, 0) + 1
-            row = by_family.setdefault(fam, [])
-            if len(row) < 40:
-                row.append({"value": val, "n": n})
-        # 2) cross-family co-occurrence among SEMANTIC families (clusters)
-        ph = ",".join("?" * len(SEM))
-        cooccur = [{"a": a, "b": b, "n": n} for a, b, n in conn.execute(
-            "SELECT a.family||':'||a.value, b.family||':'||b.value, COUNT(*) n "
-            "FROM thread_tags a JOIN thread_tags b "
-            "ON a.prompt_id=b.prompt_id AND a.family<b.family "
-            f"WHERE a.family IN ({ph}) AND b.family IN ({ph}) "
-            "GROUP BY 1,2 HAVING n>=2 ORDER BY n DESC LIMIT 40",
-            list(SEM) + list(SEM))]
-        # 3) tag x outcome — a work tag co-occurring with the outcome tag
-        outc = {}
-        for tag, oc, n in conn.execute(
-                "SELECT t.family||':'||t.value, o.value, COUNT(*) n "
-                "FROM thread_tags t JOIN thread_tags o "
-                "ON o.prompt_id=t.prompt_id AND o.family='outcome' "
-                "WHERE t.family IN ('topic','technology','pattern','activity') "
-                "GROUP BY 1,2"):
-            d = outc.setdefault(tag, {"_total": 0})
-            d[oc] = n
-            d["_total"] += n
-        outcome = sorted(({"tag": k, **v} for k, v in outc.items()),
-                         key=lambda r: -r["_total"])[:20]
-        # 4) tag x project — top topic/technology per project
-        proj = {}
-        for pj, tag, n in conn.execute(
-                "SELECT s.project, t.family||':'||t.value, "
-                "COUNT(DISTINCT t.prompt_id) n FROM thread_tags t "
-                "JOIN threads th ON th.prompt_id=t.prompt_id "
-                "JOIN sessions s ON s.session_id=th.session_id "
-                "WHERE t.family IN ('topic','technology') "
-                "AND s.project IS NOT NULL GROUP BY s.project, 2 "
-                "ORDER BY s.project, n DESC"):
-            row = proj.setdefault(pj, [])
-            if len(row) < 8:
-                row.append({"tag": tag, "n": n})
-        total = conn.execute(
-            "SELECT COUNT(DISTINCT prompt_id) FROM thread_tags").fetchone()[0]
-        return {"tagged_threads": total, "by_family": by_family,
-                "family_totals": family_totals,
-                "cooccur": cooccur, "outcome": outcome, "by_project": proj}
+        row = conn.execute(
+            "SELECT value FROM meta WHERE key='tag_analytics'").fetchone()
+        if row:
+            try:
+                return json.loads(row[0])
+            except ValueError:
+                pass                  # corrupt blob → fall through and rebuild
+        out = _compute_tag_analytics(conn)
+        _store_tag_analytics(conn, _tag_analytics_fingerprint(conn), out)
+        return out
     finally:
         conn.close()
+
+
+def _compute_tag_analytics(conn):
+    """The four analytics queries, unchanged from when they lived inline in
+    api_tags. Extracted so the reader and the background refresher cannot drift:
+    there is exactly one definition of what the payload means."""
+    SEM = ("topic", "technology", "pattern", "intent", "context", "entity")
+    # 1) value distribution per family (top 40 each) + true per-family totals
+    #    so the UI can show "top 40 of N" honestly instead of a silent cap.
+    by_family = {}
+    family_totals = {}
+    for fam, val, n in conn.execute(
+            "SELECT family, value, COUNT(DISTINCT prompt_id) n "
+            "FROM thread_tags GROUP BY family, value "
+            "ORDER BY family, n DESC"):
+        family_totals[fam] = family_totals.get(fam, 0) + 1
+        row = by_family.setdefault(fam, [])
+        if len(row) < 40:
+            row.append({"value": val, "n": n})
+    # 2) cross-family co-occurrence among SEMANTIC families (clusters)
+    ph = ",".join("?" * len(SEM))
+    cooccur = [{"a": a, "b": b, "n": n} for a, b, n in conn.execute(
+        "SELECT a.family||':'||a.value, b.family||':'||b.value, COUNT(*) n "
+        "FROM thread_tags a JOIN thread_tags b "
+        "ON a.prompt_id=b.prompt_id AND a.family<b.family "
+        f"WHERE a.family IN ({ph}) AND b.family IN ({ph}) "
+        "GROUP BY 1,2 HAVING n>=2 ORDER BY n DESC LIMIT 40",
+        list(SEM) + list(SEM))]
+    # 3) tag x outcome — a work tag co-occurring with the outcome tag
+    outc = {}
+    for tag, oc, n in conn.execute(
+            "SELECT t.family||':'||t.value, o.value, COUNT(*) n "
+            "FROM thread_tags t JOIN thread_tags o "
+            "ON o.prompt_id=t.prompt_id AND o.family='outcome' "
+            "WHERE t.family IN ('topic','technology','pattern','activity') "
+            "GROUP BY 1,2"):
+        d = outc.setdefault(tag, {"_total": 0})
+        d[oc] = n
+        d["_total"] += n
+    outcome = sorted(({"tag": k, **v} for k, v in outc.items()),
+                     key=lambda r: -r["_total"])[:20]
+    # 4) tag x project — top topic/technology per project
+    proj = {}
+    for pj, tag, n in conn.execute(
+            "SELECT s.project, t.family||':'||t.value, "
+            "COUNT(DISTINCT t.prompt_id) n FROM thread_tags t "
+            "JOIN threads th ON th.prompt_id=t.prompt_id "
+            "JOIN sessions s ON s.session_id=th.session_id "
+            "WHERE t.family IN ('topic','technology') "
+            "AND s.project IS NOT NULL GROUP BY s.project, 2 "
+            "ORDER BY s.project, n DESC"):
+        row = proj.setdefault(pj, [])
+        if len(row) < 8:
+            row.append({"tag": tag, "n": n})
+    total = conn.execute(
+        "SELECT COUNT(DISTINCT prompt_id) FROM thread_tags").fetchone()[0]
+    # Total tag INSTANCES = rows in thread_tags. by_family is capped at the
+    # top 40 values per family, so summing it under-reports badly (measured:
+    # 66,425 across the capped lists vs 73,494 real) and the V2 Tags page had
+    # no honest corpus-wide source for the figure at all - it was counting the
+    # 200-card recent slice and labelling it "tag instances".
+    # Cost: one COUNT(*) on the table the line above already scans, measured
+    # at 0.023s, and it now runs on the background refresh, not on a read.
+    # ADDITIVE ONLY. V1's dashboard.html reads named keys off this dict
+    # (tagged_threads / by_family / cooccur / outcome, loadTagPanel) and never
+    # enumerates them, so a new key cannot affect it.
+    instances = conn.execute(
+        "SELECT COUNT(*) FROM thread_tags").fetchone()[0]
+    # The caller owns `conn` (api_tags for the one-off first build,
+    # refresh_tag_analytics on the background tick), so this does not close it.
+    return {"tagged_threads": total, "tag_instances": instances,
+            "by_family": by_family,
+            "family_totals": family_totals,
+            "cooccur": cooccur, "outcome": outcome, "by_project": proj}
 
 
 def api_tags_proposed(db_path, params):
@@ -523,22 +592,6 @@ def post_session_meta(db_path, body):
         conn.close()
 
 
-def api_thread(db_path, params):
-    from fable.recall import render_thread
-    prompt_id = (params.get("id") or [""])[0]
-    budget = int((params.get("budget") or ["8000"])[0])
-    raw = (params.get("raw") or ["0"])[0] == "1"
-    text = render_thread(db_path, prompt_id, budget=budget, raw=raw)
-    conn = fdb.connect(db_path)
-    try:
-        card = _rows(conn, "SELECT * FROM cards WHERE prompt_id = ?",
-                     (prompt_id,))
-    finally:
-        conn.close()
-    return {"prompt_id": prompt_id, "text": text,
-            "card": card[0] if card else None}
-
-
 def api_generations(db_path, params):
     """Per-record copy history across vault generations for one thread."""
     prompt_id = (params.get("id") or [""])[0]
@@ -596,187 +649,6 @@ def api_diff(db_path, params):
             "identical": not diff, "diff": diff[:2000]}
 
 
-def api_graph(db_path, params):
-    """Memory graph v3 — typed/directed/weighted over gnodes/edges, the SAME
-    structure the agent queries (fable_neighbors / blast_radius). Readable by
-    construction, not a hairball: a node-type lens (default = the provenance
-    skeleton so entity nodes don\'t swamp it), an optional 2-hop ego center, an
-    edge-level lens, a degree cap, isolated nodes dropped. Params: center,
-    types(csv), levels(csv), cap."""
-    def _p(k, d=None):
-        v = params.get(k)
-        return v[0] if v else d
-    center = _p("center")
-    cap = max(20, min(int(_p("cap", "220") or 220), 600))
-    types = _p("types", "thread,file,decision,project")
-    type_set = {t.strip() for t in (types or "").split(",") if t.strip()}
-    # default to the HIERARCHY (down/up = thread→file/decision/project tree); the
-    # peer file↔file co_change mesh is the density driver, so it's off unless
-    # explicitly requested (levels=peer) — keeps the default a readable tree.
-    level_set = {l.strip() for l in (_p("levels", "down,up") or "").split(",")
-                 if l.strip()}
-    conn = fdb.connect(db_path)
-    try:
-        from fable import graph as G
-        G.ensure_schema(conn)
-        # CACHE, keyed on the params AND a freshness signal. api_graph
-        # full-scans BOTH tables on every request - 47,334 gnodes + 95,098
-        # edges into Python - and then caps the answer to 220 nodes. Indexes
-        # cannot help a full scan. Measured on the real index: 58s on the first
-        # request after a restart (cold pages against a 1.6 GB file), 12.9s on
-        # the second, 1.8s warm. It is fetched during boot hydrate, so that
-        # cold hit IS the slow page load, and every serve restart resets it.
-        #
-        # Keyed on MAX(rowid) of edges + gnodes count rather than a timer: the
-        # graph is rebuilt by build_edges every ~5 minutes, and a TTL would
-        # either serve a stale graph after a rebuild or expire when nothing had
-        # changed. Same reasoning as the terms fingerprint.
-        try:
-            fresh = conn.execute(
-                "SELECT (SELECT MAX(rowid) FROM edges),"
-                " (SELECT COUNT(*) FROM gnodes)").fetchone()
-        except Exception:
-            fresh = None
-        gkey = (center, cap, tuple(sorted(type_set)),
-                tuple(sorted(level_set)), fresh)
-        hit = _GRAPH_CACHE.get("key")
-        if fresh is not None and hit == gkey:
-            return _GRAPH_CACHE["data"]
-        # The full scan needs ONE column: type, for the node lens. label and
-        # ref are only ever read for the ~220 nodes that survive the cap, so
-        # they are fetched afterwards by id instead of materialising 47k
-        # four-tuples per cold call.
-        ntype = dict(conn.execute("SELECT id, type FROM gnodes"))
-
-        def keep_type(nid):
-            return (not type_set) or ntype.get(nid, "") in type_set
-
-        eq, ea = "SELECT src, dst, rel, level, weight FROM edges", []
-        if level_set:
-            eq += " WHERE level IN (%s)" % ",".join("?" * len(level_set))
-            ea = list(level_set)
-        all_edges = list(conn.execute(eq, ea))   # NOT type-filtered yet — the
-        # type lens is applied to NODES after scoping (below), so a single-type
-        # view (e.g. files only) still shows that type's nodes instead of going
-        # blank for lack of same-type edges.
-
-        # SCOPE the graph: a center node (ego), OR all threads in a session /
-        # work-project — so one view never leaks in unrelated projects.
-        seeds = set()
-        if center:
-            res = G._resolve_node(conn, center)
-            if res:
-                seeds = {res[0]}
-        else:
-            session = _p("session")
-            project = _p("project")
-            if session:
-                seeds = {f"thread:{r[0]}" for r in conn.execute(
-                    "SELECT prompt_id FROM threads WHERE session_id=?",
-                    (session,))}
-            elif project:
-                try:
-                    from fable import tasktime
-                    wp = tasktime.work_projects(db_path, conn)
-                except Exception:
-                    wp = {}
-                cwdp = dict(conn.execute(
-                    "SELECT session_id, project FROM sessions"))
-                pl = project.lower()
-                for pid, sid in conn.execute(
-                        "SELECT prompt_id, session_id FROM threads"):
-                    p = wp.get(sid) or cwdp.get(sid) or ""
-                    if pl in p.lower():
-                        seeds.add(f"thread:{pid}")
-        # universe = the in-scope node set, computed over the FULL edge set so
-        # the type lens can't starve the scope. Scoped → seeds + 2-hop ego;
-        # unscoped (all sessions) → every endpoint at the chosen levels.
-        if seeds:
-            adj = {}
-            for s, d, *_ in all_edges:
-                adj.setdefault(s, set()).add(d)
-                adj.setdefault(d, set()).add(s)
-            seen, frontier = set(seeds), list(seeds)
-            for _ in range(2):
-                nxt = []
-                for n in frontier:
-                    for m in adj.get(n, ()):
-                        if m not in seen:
-                            seen.add(m)
-                            nxt.append(m)
-                frontier = nxt
-            universe = seen
-        else:
-            universe = set()
-            for s, d, *_ in all_edges:
-                universe.add(s)
-                universe.add(d)
-
-        # TYPE lens on NODES (not edges): isolated nodes of a selected type are
-        # KEPT, so toggling one type shows that type's nodes rather than nothing.
-        shown = {nid for nid in universe if keep_type(nid)}
-        disp_edges = [e for e in all_edges if e[0] in shown and e[1] in shown]
-        deg, gdeg = {}, {}
-        for s, d, *_ in all_edges:                   # global degree = importance
-            gdeg[s] = gdeg.get(s, 0) + 1
-            gdeg[d] = gdeg.get(d, 0) + 1
-        for s, d, *_ in disp_edges:                  # in-view degree
-            deg[s] = deg.get(s, 0) + 1
-            deg[d] = deg.get(d, 0) + 1
-        # rank by in-view degree, then overall importance — a capped single-type
-        # view surfaces the nodes that matter, connected or isolated.
-        # The tie-break is part of the CONTRACT, not a detail. `shown` is a
-        # set, so `sorted` on (-deg, -gdeg) alone leaves equal-degree nodes in
-        # set-iteration order - which depends on string hash randomisation and
-        # therefore on the PROCESS. Measured on the real index: seeds 1 and 2
-        # returned 301 links, seed 3 returned 305 and a different node set.
-        # Same database, same params, different graph, and the cache key cannot
-        # see the difference. Sorting by id last makes the answer a function of
-        # the data alone.
-        ranked = sorted(shown, key=lambda n: (-deg.get(n, 0), -gdeg.get(n, 0), n))
-        keep = set(ranked[:cap])
-        links = [{"source": s, "target": d, "kind": rel, "level": lv,
-                  "weight": round(w, 1)}
-                 for s, d, rel, lv, w in disp_edges if s in keep and d in keep]
-        # df must count the edges ACTUALLY IN THIS RESPONSE. It used to report
-        # `deg`, the pre-cap degree, while `links` above is filtered to the
-        # post-cap `keep` set - so every node in a capped view (the default: cap
-        # 220 against ~14.8k nodes) advertised a degree it could not show.
-        # Measured before the fix: project:assistant claimed df=337 and drew 0
-        # links; project:vj claimed 1616 and drew 43; all 220/220 nodes
-        # disagreed. Both UIs size nodes by df, and V1's tooltip renders it as
-        # "in N threads", so the number on screen contradicted the picture.
-        # The pre-cap degree is still useful, so it is kept as total_degree
-        # rather than silently conflated with the visible one.
-        vis = {}
-        for lk in links:
-            vis[lk["source"]] = vis.get(lk["source"], 0) + 1
-            vis[lk["target"]] = vis.get(lk["target"], 0) + 1
-        # labels/refs for the kept nodes only - one indexed lookup, not a scan
-        kept_ids = sorted(keep)
-        nmeta = {}
-        for i in range(0, len(kept_ids), 400):
-            chunk = kept_ids[i:i + 400]
-            nmeta.update({r[0]: (r[1], r[2], r[3]) for r in conn.execute(
-                "SELECT id, type, label, ref FROM gnodes WHERE id IN (%s)"
-                % ",".join("?" * len(chunk)), chunk)})
-        nodes = []
-        for nid in kept_ids:
-            t, label, ref = nmeta.get(nid, ("?", nid, None))
-            nodes.append({"id": nid, "group": t, "label": label, "ref": ref,
-                          "df": vis.get(nid, 0),
-                          "total_degree": deg.get(nid, 0)})
-        out_payload = {"nodes": nodes, "links": links,
-                       "meta": {"shown": len(nodes), "total": len(shown),
-                                "center": center, "types": sorted(type_set),
-                                "cap": cap}}
-        if fresh is not None:
-            _GRAPH_CACHE.update(key=gkey, data=out_payload)
-        return out_payload
-    finally:
-        conn.close()
-
-
 def api_receipts(db_path, params):
     """SHA-256 trust receipts over destructive vault ops (surgery/prune)."""
     from fable import receipts
@@ -794,14 +666,6 @@ def api_suggestions(db_path, params):
     from fable.surgery import suggestions
     session = (params.get("session") or [""])[0]
     return suggestions(db_path, session)
-
-
-def api_context(db_path, params):
-    from fable.contextpack import build_context
-    return {"pack": build_context(
-        db_path, (params.get("q") or [""])[0],
-        budget=int((params.get("budget") or ["12000"])[0]),
-        max_threads=int((params.get("n") or ["5"])[0]))}
 
 
 # USD per MTok: (input, output, cache_read, cache_write). Substring match.
@@ -1044,131 +908,21 @@ def api_dashboard(db_path, params):
     return _cache_put(_DASHBOARD_CACHE, ckey, now, out)
 
 
-def api_files(db_path, params):
-    from fable.filetime import known_files
-    q = (params.get("q") or [""])[0]
-    return known_files(db_path, q)
 
 
-def api_filehist(db_path, params):
-    from fable.filetime import file_events, reconstruct
-    path = (params.get("path") or [""])[0]
-    versions = reconstruct(file_events(db_path, path))
-    return {"path": path, "versions": [
-        {**{k: v[k] for k in ("uuid", "ts", "tool", "ok", "note",
-                              "bytes", "session_id", "prompt_id")},
-         "derived": bool(v.get("derived"))}
-        for v in versions]}
 
 
-_FT_KEEP = 16   # most-recent versions kept per file — shared by timeline + diff
-_FT_VCACHE = {}  # path -> (nrec, versions[-_FT_KEEP:]). reconstruct reads every
                  # content span from disk (~0.7s/file); cache it so the picker,
                  # story and each diff don't re-read. Keyed by record count so a
                  # newly-indexed edit refreshes it.
 
 
-def _file_versions(db_path, path):
-    """Reconstructed most-recent versions of one file, memoized by record count so
-    a diff/story fetch costs disk only on the file's first view, not every time."""
-    from fable.filetime import file_events, reconstruct
-    conn = fdb.connect(db_path)
-    try:
-        nrec = conn.execute("SELECT COUNT(*) FROM records").fetchone()[0]
-    finally:
-        conn.close()
-    hit = _FT_VCACHE.get(path)
-    if hit and hit[0] == nrec:
-        return hit[1]
-    vs = reconstruct(file_events(db_path, path))[-_FT_KEEP:]
-    _FT_VCACHE[path] = (nrec, vs)
-    return vs
 
 
-def _file_project(path):
-    """Project a file belongs to — the segment after the workspace root
-    (…/01_Algos/<project>/…), or after the nested-workspace dir
-    (…/01_Algos/00/<project>/…). Drives the Time-travel project filter."""
-    parts = [p for p in (path or "").split("/") if p]
-    for i, seg in enumerate(parts):
-        if seg == "01_Algos" and i + 1 < len(parts):
-            nxt = parts[i + 1]
-            if nxt == "00" and i + 2 < len(parts):
-                return parts[i + 2]
-            return nxt
-    for i, seg in enumerate(parts):       # fallback: a nested 00/<project> anywhere
-        if seg == "00" and i + 1 < len(parts):
-            return parts[i + 1]
-    return parts[-2] if len(parts) >= 2 else "—"
 
 
-def _file_vers_story(db_path, path):
-    """ONE file's version metadata (no content bodies) + story groups (each editing
-    thread's card). The heavy part — reconstruct (cached) + card lookups."""
-    import datetime as _dt
-    today = _dt.date.today()
-
-    def _days(ts):
-        try:
-            return (today - _dt.date.fromisoformat((ts or "")[:10])).days
-        except Exception:
-            return 0
-
-    versions = _file_versions(db_path, path)
-    vers, groups = [], []
-    for i, v in enumerate(versions):
-        pid = v.get("prompt_id")
-        if groups and groups[-1]["_pid"] == pid:
-            groups[-1]["to"] = i
-            groups[-1]["edits"] += 1
-        else:
-            groups.append({"_pid": pid, "from": i, "to": i, "edits": 1,
-                           "days": _days(v.get("ts"))})
-        vers.append({
-            "v": i, "ok": bool(v.get("ok")),
-            "derived": bool(v.get("derived")), "tool": v.get("tool"),
-            # lane = the editing THREAD (prompt_id), not the session: a file is
-            # edited within one marathon session but across many work-episodes,
-            # and those are the real branch lanes.
-            "sess": ((v.get("prompt_id") or "")[:4]) or "----",
-            "pid": v.get("prompt_id"),       # full thread id, for "open the conversation"
-            "bytes": v.get("bytes") or 0,
-            "ts": (v.get("ts") or "")[:19].replace("T", " "),
-            "days": _days(v.get("ts")), "title": "",
-            "msg": v.get("note") or ("%s · %s B" % (
-                v.get("tool"), v.get("bytes") or 0)),
-        })
-    conn = fdb.connect(db_path)
-    try:
-        for g in groups:
-            pid = g.pop("_pid")
-            g["pid"] = pid          # full thread id for the story card's "open thread"
-            g["type"] = g["title"] = g["outcome"] = ""
-            g["decisions"], g["tags"] = [], []
-            if pid:
-                card = conn.execute(
-                    "SELECT title, type, outcome, decisions FROM cards "
-                    "WHERE prompt_id = ?", (pid,)).fetchone()
-                if card:
-                    g["title"], g["type"], g["outcome"] = (
-                        card[0] or "", card[1] or "", card[2] or "")
-                    try:
-                        g["decisions"] = json.loads(card[3] or "[]")
-                    except (ValueError, TypeError):
-                        g["decisions"] = []
-                    g["tags"] = ["%s:%s" % (fam, val) for fam, val in conn.execute(
-                        "SELECT family, value FROM thread_tags WHERE prompt_id = ? "
-                        "ORDER BY family", (pid,))]
-            # label each version in this episode with its thread's card title (the "why")
-            if g["title"]:
-                for k in range(g["from"], g["to"] + 1):
-                    vers[k]["msg"] = g["title"]
-    finally:
-        conn.close()
-    return vers, groups
 
 
-_FT_FILELIST = {"files": [], "ready": False, "computing": False}
 # Cached light file list (path/project/edits). edited_files does a full vault scan
 # that reads+parses thousands of tool_use spans from disk — slow and GIL-heavy, so
 # it must NEVER run inside a request (it would freeze the whole threaded server).
@@ -1176,224 +930,20 @@ _FT_FILELIST = {"files": [], "ready": False, "computing": False}
 # from memory.
 
 
-def _compute_file_list(db_path):
-    """The slow part — ONE full edit-records scan → list of ALL edited files, each
-    with its project = dominant editing-SESSION project (the same sessions.project
-    source Overview uses, NOT a path guess), and path variants coalesced like
-    known_files. Background thread only."""
-    import json
-    from collections import Counter
-    from fable.filetime import EDIT_TOOLS, _canonical_map
-    from fable.jsonl import read_span
-    try:
-        conn = fdb.connect(db_path)
-        try:
-            sproj = {sid: proj for sid, proj in
-                     conn.execute("SELECT session_id, project FROM sessions")}
-            rows = conn.execute(
-                "SELECT f.session_id, f.path, r.offset, r.length "
-                "FROM records r JOIN files f ON f.id = r.file_id "
-                "JOIN fts ft ON ft.uuid = r.uuid "
-                "WHERE r.block_kinds LIKE '%tool_use%' AND (ft.content LIKE '%Edit%'"
-                " OR ft.content LIKE '%Write%' OR ft.content LIKE '%Read%')"
-            ).fetchall()
-        finally:
-            conn.close()
-        tools = set(EDIT_TOOLS) | {"Read"}
-        counts, pj = {}, {}
-        for sid, fpath, offset, length in rows:
-            try:
-                obj = json.loads(read_span(fpath, offset, length)
-                                 .decode("utf-8", "surrogateescape"))
-            except (OSError, ValueError):
-                continue
-            msg = obj.get("message")
-            content = msg.get("content") if isinstance(msg, dict) else None
-            if not isinstance(content, list):
-                continue
-            proj = sproj.get(sid)
-            for b in content:
-                if (isinstance(b, dict) and b.get("type") == "tool_use"
-                        and b.get("name") in tools):
-                    inp = b.get("input") or {}
-                    fp = inp.get("file_path") or inp.get("path")
-                    if fp and isinstance(fp, str):
-                        counts[fp] = counts.get(fp, 0) + 1
-                        if proj:
-                            pj.setdefault(fp, Counter())[proj] += 1
-        cmap = _canonical_map(list(counts))          # fold path variants onto one key
-        mc, mp = {}, {}
-        for fp, n in counts.items():
-            k = cmap[fp]
-            mc[k] = mc.get(k, 0) + n
-            if fp in pj:
-                mp.setdefault(k, Counter()).update(pj[fp])
-        files = []
-        for k, n in sorted(mc.items(), key=lambda kv: -kv[1])[:500]:
-            pc = mp.get(k)
-            proj = pc.most_common(1)[0][0] if pc else _file_project(k)
-            files.append({"path": k, "project": proj or "—", "edits": n})
-        _FT_FILELIST["files"] = files
-        _FT_FILELIST["ready"] = True
-    except Exception:
-        pass
-    finally:
-        _FT_FILELIST["computing"] = False
-    return _FT_FILELIST["files"]
 
 
-def api_filetimeline(db_path, params):
-    """Light file list for the Time-travel picker, served from the background-built
-    cache so a request NEVER runs the slow vault scan. ready=false → the build is
-    still in flight (the UI shows a loading state and retries); we kick it off here
-    in a background thread if it hasn't started."""
-    if not _FT_FILELIST["ready"] and not _FT_FILELIST["computing"]:
-        _FT_FILELIST["computing"] = True
-        threading.Thread(target=_compute_file_list, args=(db_path,),
-                         daemon=True).start()
-    return {"files": _FT_FILELIST["files"], "ready": _FT_FILELIST["ready"]}
 
 
-def api_fileversions(db_path, params):
-    """ONE file's version metadata + story (the heavy reconstruct), for the file the
-    user opened. Cached by record count, so re-opening it is instant."""
-    path = (params.get("path") or [""])[0]
-    if not path:
-        return {"path": "", "vers": [], "story": []}
-    try:
-        vers, story = _file_vers_story(db_path, path)
-    except Exception:
-        vers, story = [], []
-    return {"path": path, "vers": vers, "story": story}
 
 
-def api_ftdiff(db_path, params):
-    """Time-travel diff: line diff between two reconstructed versions (a,b index
-    into the SAME most-recent slice api_filetimeline uses), pre-collapsed into the
-    redesign's lcsDiff row shape ({op:eq/del/ins, a,b,al,bl} + {gap:N}) so its
-    diff panel renders unchanged. Only changed lines + small context travel, so
-    even a 200 KB file diffs in a few KB. (Distinct from api_filediff/2, which
-    serve the old dashboard's Files tab in their own shapes.)"""
-    import difflib
-    path = (params.get("path") or [""])[0]
-    try:
-        versions = _file_versions(db_path, path)
-    except Exception:
-        versions = []
-
-    def lines_at(k):
-        if 0 <= k < len(versions):
-            c = versions[k].get("content")
-            return c.split("\n") if c is not None else []
-        return []
-
-    a = int((params.get("a") or ["0"])[0])
-    b = int((params.get("b") or ["0"])[0])
-    la, lb = lines_at(a), lines_at(b)
-    raw = []
-    for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(
-            None, la, lb, autojunk=False).get_opcodes():
-        if tag == "equal":
-            for k in range(i2 - i1):
-                raw.append({"op": "eq", "a": la[i1 + k], "b": lb[j1 + k],
-                            "al": i1 + k + 1, "bl": j1 + k + 1})
-        else:
-            for k in range(i1, i2):
-                raw.append({"op": "del", "a": la[k], "b": None,
-                            "al": k + 1, "bl": None})
-            for k in range(j1, j2):
-                raw.append({"op": "ins", "a": None, "b": lb[k],
-                            "al": None, "bl": k + 1})
-    n_add = sum(1 for r in raw if r["op"] == "ins")
-    n_del = sum(1 for r in raw if r["op"] == "del")
-    rows, run = [], []                         # collapse long equal runs (3+gap+3)
-
-    def flush():
-        if len(run) > 8:
-            rows.extend(run[:3])
-            rows.append({"gap": len(run) - 6})
-            rows.extend(run[-3:])
-        else:
-            rows.extend(run)
-        run.clear()
-
-    for r in raw:
-        if r["op"] == "eq":
-            run.append(r)
-        else:
-            flush()
-            rows.append(r)
-    flush()
-    return {"path": path, "a": a, "b": b, "rows": rows,
-            "nAdd": n_add, "nDel": n_del}
 
 
-def api_filestory(db_path, params):
-    """File evolution correlated with the reasoning behind each change: the
-    file's versions grouped by the thread that produced them, each annotated
-    with that thread's card (decision / outcome) and tags — what changed, why."""
-    from fable.filetime import file_events, reconstruct
-    path = (params.get("path") or [""])[0]
-    versions = reconstruct(file_events(db_path, path))
-    groups = []
-    for i, v in enumerate(versions):
-        pid = v.get("prompt_id")
-        if groups and groups[-1]["prompt_id"] == pid:
-            groups[-1]["to"] = i
-            groups[-1]["edits"] += 1
-            groups[-1]["bytes"] = v.get("bytes")
-        else:
-            groups.append({"prompt_id": pid, "from": i, "to": i, "edits": 1,
-                           "ts": v.get("ts"), "bytes": v.get("bytes"),
-                           "tool": v.get("tool"),
-                           "session_id": v.get("session_id")})
-    conn = fdb.connect(db_path)
-    try:
-        for g in groups:
-            pid = g["prompt_id"]
-            if not pid:
-                continue
-            card = conn.execute(
-                "SELECT title, type, outcome, decisions FROM cards "
-                "WHERE prompt_id = ?", (pid,)).fetchone()
-            if card:
-                try:
-                    g["decisions"] = json.loads(card[3] or "[]")
-                except (ValueError, TypeError):
-                    g["decisions"] = []
-                g["title"], g["type"], g["outcome"] = card[0], card[1], card[2]
-                g["tags"] = ["%s:%s" % (f, val) for f, val in conn.execute(
-                    "SELECT family, value FROM thread_tags WHERE prompt_id = ? "
-                    "ORDER BY family", (pid,))]
-    finally:
-        conn.close()
-    return {"path": path, "groups": groups}
 
 
-def api_filediff(db_path, params):
-    from fable.filetime import file_events, reconstruct, file_diff
-    path = (params.get("path") or [""])[0]
-    a = int((params.get("a") or ["0"])[0])
-    b = int((params.get("b") or ["0"])[0])
-    versions = reconstruct(file_events(db_path, path))
-    return {"path": path, "a": a, "b": b,
-            "diff": file_diff(versions, a, b)}
 
 
-def api_fileversion(db_path, params):
-    from fable.filetime import file_events, reconstruct
-    path = (params.get("path") or [""])[0]
-    i = int((params.get("i") or ["0"])[0])
-    versions = reconstruct(file_events(db_path, path))
-    v = versions[i]
-    return {"i": i, "content": v["content"], "ok": v["ok"],
-            "note": v["note"], "ts": v["ts"], "tool": v["tool"]}
 
 
-def api_sessionfiles(db_path, params):
-    from fable.filetime import session_files
-    session = (params.get("session") or [""])[0]
-    return session_files(db_path, session)
 
 
 def api_export(db_path, params):
@@ -1424,14 +974,44 @@ def _grade(fails):
     return "A" if fails <= 0 else "B" if fails == 1 else "C" if fails == 2 else "D"
 
 
+# A caller that omits `limit` used to get EVERY card: measured 8,448 cards /
+# 19.5 MB on a mature archive, and it grows with the corpus forever. The
+# dashboard always passes a limit (20 / 200), so this never bit V2 — but any
+# other caller, a curl, or a future view walks straight into it. Defaulting the
+# cap fixes that; `limit=0` is the explicit opt-out for anyone who genuinely
+# wants the whole set, so no capability is lost.
+_CARDS_DEFAULT_LIMIT = 500
+
+
 def api_cards(db_path, params):
     tag = (params.get("tag") or [None])[0]
     raw = (params.get("limit") or [None])[0]
-    limit = int(raw) if (raw and str(raw).isdigit()) else None
+    if raw is not None and str(raw).isdigit():
+        limit = int(raw) or None            # limit=0 → deliberately uncapped
+    else:
+        limit = _CARDS_DEFAULT_LIMIT
     roff = (params.get("offset") or ["0"])[0]
     offset = int(roff) if str(roff).isdigit() else 0
-    # rows are ORDER BY first_ts DESC (recency); with no tag filter we LIMIT/OFFSET in
-    # SQL so the dashboard's paginated views never pull the whole ~6k-card / 12 MB set.
+    # rows are ORDER BY first_ts DESC (recency), LIMIT/OFFSET in SQL — including
+    # the tag path. That path used to filter in PYTHON after fetching every card:
+    # a tag query pulled all 8,448 rows, built an IN(...) with 8,448 placeholders
+    # to attach their tags, filtered, then sliced to the caller's page. The
+    # response was correctly capped, so it looked bounded; the WORK was not, and
+    # it grew with the corpus (measured 0.43s vs 0.11s for the same page size).
+    # EXISTS rather than a JOIN: a bare value can match several families on one
+    # card, and a join would return that card once per matching row.
+    tag_sql, tag_args = "", []
+    if tag:
+        fam, sep, val = tag.partition(":")
+        if sep and val:                       # 'family:value' — that exact pair
+            tag_sql = ("WHERE EXISTS(SELECT 1 FROM thread_tags tt "
+                       "WHERE tt.prompt_id = c.prompt_id "
+                       "AND tt.family = ? AND tt.value = ?) ")
+            tag_args = [fam, val]
+        else:                                 # bare value — any family, as before
+            tag_sql = ("WHERE EXISTS(SELECT 1 FROM thread_tags tt "
+                       "WHERE tt.prompt_id = c.prompt_id AND tt.value = ?) ")
+            tag_args = [fam]
     conn = fdb.connect(db_path)
     try:
         rows = _rows(conn, """
@@ -1439,8 +1019,9 @@ def api_cards(db_path, params):
                    t.sidechain_turns, t.models, s.project
             FROM cards c LEFT JOIN threads t ON t.prompt_id = c.prompt_id
             LEFT JOIN sessions s ON s.session_id = t.session_id
-            ORDER BY t.first_ts DESC""" + ((" LIMIT %d OFFSET %d" % (limit, offset))
-                                           if limit and not tag else ""))
+            """ + tag_sql + """ORDER BY t.first_ts DESC""" + (
+                (" LIMIT %d OFFSET %d" % (limit, offset)) if limit else ""),
+                      tag_args)
         # Scope both aux lookups to the rows actually being returned. They used to
         # aggregate the WHOLE card_attempts table (~130k rows) and the WHOLE
         # thread_tags table on every call — including a limit=200 page — so the
@@ -1464,55 +1045,13 @@ def api_cards(db_path, params):
             r["gen_fails"] = max(0, n - ok)
             r["grade"] = _grade(r["gen_fails"])
             r["tags"] = tagmap.get(r["prompt_id"], [])
-        if tag:
-            fam, sep, val = tag.partition(":")
-            if sep and val:
-                key = f"{fam}:{val}"
-                rows = [r for r in rows if key in r["tags"]]
-            else:
-                rows = [r for r in rows
-                        if any(t.split(":", 1)[-1] == fam for t in r["tags"])]
-        if tag and limit:
-            rows = rows[offset:offset + limit]
+        # No Python tag filter and no post-hoc slice: the EXISTS clause above
+        # already selected only matching cards and SQL applied the page. Every
+        # row fetched is a row returned, and `tags` is still attached to all of
+        # them, so the response shape is byte-identical to the old path.
         return rows
     finally:
         conn.close()
-
-
-def api_timeline(db_path, params):
-    """The archive over time — a lightweight per-project thread sample spread across
-    the full first_ts range, for the Recall timeline swimlanes. Stride-samples each
-    project to <= cap threads so the lanes span the whole archive (Mar→today) without
-    the heavy /api/cards dump. Returns per project: full count + the sampled threads."""
-    cap = (params.get("cap") or ["60"])[0]
-    cap = int(cap) if (str(cap).isdigit() and int(cap) > 0) else 60
-    conn = fdb.connect(db_path)
-    try:
-        rows = _rows(conn, """
-            SELECT t.prompt_id AS id, COALESCE(s.project,'unknown') AS project,
-                   t.first_ts AS first_ts, COALESCE(t.est_tokens,0) AS est_tokens,
-                   c.type AS type, c.title AS title
-            FROM threads t LEFT JOIN sessions s ON s.session_id = t.session_id
-            LEFT JOIN cards c ON c.prompt_id = t.prompt_id
-            WHERE t.first_ts IS NOT NULL
-            ORDER BY project, t.first_ts""")
-    finally:
-        conn.close()
-    byproj = {}
-    for r in rows:
-        byproj.setdefault(r["project"], []).append(r)
-    out = []
-    for proj, lst in byproj.items():
-        n = len(lst)
-        if n > cap:
-            step = n / float(cap)
-            sample = [lst[int(i * step)] for i in range(cap)]
-            sample[-1] = lst[-1]                       # always keep the newest
-        else:
-            sample = lst
-        out.append({"project": proj, "count": n, "threads": sample})
-    out.sort(key=lambda g: -g["count"])
-    return out
 
 
 _FRICTION_PATTERNS = [
@@ -1841,97 +1380,6 @@ def post_rules_defragment(db_path, body):
         finally:
             conn.close()
     return _fdb.write_retry(lambda: rules.defragment(db_path, sim=sim))
-
-
-def api_skills(db_path, params):
-    """Skill candidates — recurring procedures detected GLOBALLY across the corpus
-    (a skill is reusable by any project). list / detect / triage / build."""
-    from fable import skills
-    status = (params.get("status") or [None])[0]    # parse_qs values are lists
-    return {"candidates": skills.list_candidates(db_path, status=status)}
-
-
-def api_skills_brief(db_path, params):
-    from fable import skills
-    slug = (params.get("slug") or [""])[0]          # parse_qs values are lists
-    return {"slug": slug, "brief": skills.skill_brief(db_path, slug)}
-
-
-def post_skills_detect(db_path, body):
-    """Global detection is a ~90s clustering pass — run it in the background; the
-    lens polls /api/skills for the new candidates."""
-    import threading
-    from fable import skills, logs
-
-    def _run():
-        try:
-            n = len(skills.detect_candidates(db_path))
-            logs.log_event(db_path, "skills", "info", "detect",
-                           "%d candidate(s)" % n)
-        except Exception as e:
-            logs.log_event(db_path, "skills", "error", "detect failed",
-                           repr(e)[:160])
-    threading.Thread(target=_run, daemon=True).start()
-    return {"started": True}
-
-
-def post_skills_triage(db_path, body):
-    from fable import skills
-    return skills.set_status(db_path, body.get("slug"), body.get("status"))
-
-
-_SKILL_AUTHOR_PROMPT = (
-    "You are authoring a Claude Code SKILL.md from a fable skill brief built from "
-    "REAL session history (verbatim decisions, gotchas, file patterns). Output "
-    "ONLY the SKILL.md content — YAML frontmatter (name, description) then "
-    "sections: ## When to Use · ## Procedure (numbered, concrete steps) · "
-    "## Pitfalls · ## Verification. Ground every line in the brief; never "
-    "invent. No preamble and no surrounding code fences.\n\nBRIEF:\n%s\n")
-
-
-def post_skills_build(db_path, body):
-    """Draft a SKILL.md with headless Claude (the claude-cli provider) from the
-    candidate's brief, write it to ~/.claude/skills/<slug>/SKILL.md, mark the
-    candidate 'drafted'. Background — the lens polls for the flip. It's a DRAFT
-    (skill-creator's interactive refinement happens in a real session)."""
-    import threading
-    from fable import skills, logs
-    slug = (body.get("slug") or "").strip()
-    provider = body.get("provider") or "claude-cli"
-
-    def _run():
-        try:
-            brief = skills.skill_brief(db_path, slug)
-            if not brief:
-                logs.log_event(db_path, "skills", "warn", "build",
-                               "no candidate %s" % slug)
-                return
-            from fable import providers
-            md = providers.complete(_SKILL_AUTHOR_PROMPT % brief,
-                                    provider=provider, model="sonnet")
-            md = (md or "").strip()
-            if md.startswith("```"):                       # strip stray fences
-                md = md.split("\n", 1)[-1]
-                if md.rstrip().endswith("```"):
-                    md = md.rstrip()[:-3]
-            md = md.strip()
-            if not md:
-                logs.log_event(db_path, "skills", "error", "build",
-                               "empty draft for %s" % slug)
-                return
-            dest = os.path.join(os.path.expanduser("~/.claude/skills"), slug,
-                                "SKILL.md")
-            os.makedirs(os.path.dirname(dest), exist_ok=True)
-            with open(dest, "w", encoding="utf-8") as f:
-                f.write(md)
-            skills.set_status(db_path, slug, "drafted")
-            logs.log_event(db_path, "skills", "info", "build",
-                           "drafted %s → %s" % (slug, dest))
-        except Exception as e:
-            logs.log_event(db_path, "skills", "error", "build failed",
-                           repr(e)[:200])
-    threading.Thread(target=_run, daemon=True).start()
-    return {"started": True, "slug": slug}
 
 
 ROUTES = {
@@ -2442,6 +1890,11 @@ ROUTES["/api/notifications"] = api_notifications
 ROUTES["/api/embeddings"] = api_embeddings
 ROUTES["/api/mute"] = api_mute
 ROUTES["/api/proxy"] = api_proxy
+# UNROUTED BY EITHER UI (audited 2026-08-09). Neither V1 (fable/dashboard.html)
+# nor V2 (fable/ui/) calls this, and nothing in cli.py, mcp.py or the hooks does
+# either. Kept, not deleted: it is backed by a real implementation
+# (fable.recall.executive) and is reachable by curl / any future surface. If you
+# wire it up, drop this note. Same for the three POST routes marked below.
 ROUTES["/api/executive"] = api_executive
 ROUTES["/api/logs"] = api_logs
 ROUTES["/api/cards/health"] = api_cards_health
@@ -2454,44 +1907,45 @@ ROUTES["/api/tags/proposed"] = api_tags_proposed
 ROUTES["/api/card-drops"] = api_card_drops
 ROUTES["/api/receipts"] = api_receipts
 ROUTES["/api/export"] = api_export
+# ── file time-travel lives in fable/api/files.py ──────────────────────
+# Extracted verbatim (AST-identical bodies, 34 parity tests against the
+# real index). serve.py keeps the ROUTE TABLE and imports the handlers;
+# it no longer owns their implementation.
+#
+# _FT_FILELIST is imported, NOT re-declared. serve()'s bootstrap warms
+# that cache in a background thread, so a second copy here would leave
+# two caches diverging silently - the router would answer from one while
+# the pre-warm filled the other.
+from fable.api.files import (            # noqa: E402
+    api_files, api_filehist, api_filetimeline, api_fileversions,
+    api_ftdiff, api_filestory, api_filediff, api_filediff2,
+    api_fileversion, api_sessionfiles,
+    _FT_FILELIST, _compute_file_list,
+)
+
 ROUTES["/api/files"] = api_files
+
+# ── the skills forge lives in fable/api/skills.py ──────────────────────
+# Extracted verbatim and switched over in one change (parity-tested against
+# the pre-extraction serve.py, on the real index). serve.py keeps the ROUTE
+# TABLE and imports the handlers; it no longer owns their implementation.
+#
+# One module-level import serves BOTH tables: the two GETs are registered
+# just below, the three POSTs at POST_ROUTES further down. Neither table
+# binds these by dict literal, so this import only has to precede the first
+# assignment, not the module's own route dict.
+#
+# _SKILL_AUTHOR_PROMPT moved WITH the handlers and is deliberately not
+# re-exported here - post_skills_build is its only reader, and a second copy
+# in serve.py would be state that no longer has an owner.
+from fable.api.skills import (          # noqa: E402
+    api_skills, api_skills_brief,
+    post_skills_detect, post_skills_triage, post_skills_build,
+)
+
+
 ROUTES["/api/skills"] = api_skills
 ROUTES["/api/skills/brief"] = api_skills_brief
-def api_filediff2(db_path, params):
-    """Side-by-side diff rows (difflib opcodes) for the Files tab."""
-    from fable.filetime import file_events, reconstruct
-    import difflib
-    one = lambda k: (params.get(k) or [None])[0]
-    path, a, b = one("path"), int(one("a") or 0), int(one("b") or 0)
-    versions = reconstruct(file_events(db_path, path))
-    va, vb = versions[a], versions[b]
-    if va["content"] is None or vb["content"] is None:
-        raise ValueError("one of the selected versions is not "
-                         "reconstructable")
-    A, B = va["content"].splitlines(), vb["content"].splitlines()
-    rows = []
-    for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(
-            None, A, B, autojunk=False).get_opcodes():
-        if tag == "equal":
-            for k in range(i2 - i1):
-                rows.append({"op": "eq", "al": i1 + k + 1, "a": A[i1 + k],
-                             "bl": j1 + k + 1, "b": B[j1 + k]})
-        else:
-            la, lb = i2 - i1, j2 - j1
-            for k in range(max(la, lb)):
-                rows.append({
-                    "op": tag,
-                    "al": i1 + k + 1 if k < la else None,
-                    "a": A[i1 + k] if k < la else None,
-                    "bl": j1 + k + 1 if k < lb else None,
-                    "b": B[j1 + k] if k < lb else None})
-        if len(rows) > 8000:
-            rows.append({"op": "eq", "al": None, "a": "… diff truncated …",
-                         "bl": None, "b": "… diff truncated …"})
-            break
-    return {"rows": rows,
-            "a": {"i": a, "ts": va["ts"], "tool": va["tool"]},
-            "b": {"i": b, "ts": vb["ts"], "tool": vb["tool"]}}
 
 
 ROUTES["/api/filediff2"] = api_filediff2
@@ -3036,7 +2490,7 @@ def post_prune_slim(db_path, body):
 
 
 POST_ROUTES = {
-    "/api/curate/plan": post_curate_plan,
+    "/api/curate/plan": post_curate_plan,               # UNROUTED BY EITHER UI
     "/api/curate/apply": post_curate_apply,
     "/api/surgery/plan": post_surgery_plan,
     "/api/surgery/apply": post_surgery_apply,
@@ -3444,7 +2898,7 @@ POST_ROUTES["/api/cards/resume"] = post_cards_resume
 POST_ROUTES["/api/cards/dequeue"] = post_cards_dequeue
 POST_ROUTES["/api/cards/job"] = post_cards_job
 POST_ROUTES["/api/tags/promote"] = post_tags_promote
-POST_ROUTES["/api/tags/snap"] = post_tags_snap
+POST_ROUTES["/api/tags/snap"] = post_tags_snap          # UNROUTED BY EITHER UI
 POST_ROUTES["/api/skills/detect"] = post_skills_detect
 POST_ROUTES["/api/skills/triage"] = post_skills_triage
 POST_ROUTES["/api/skills/build"] = post_skills_build
@@ -3452,7 +2906,7 @@ POST_ROUTES["/api/tags/blacklist"] = post_tags_blacklist
 POST_ROUTES["/api/tags/autopromote"] = post_tags_autopromote
 POST_ROUTES["/api/card-drops/triage"] = post_card_drops_triage
 POST_ROUTES["/api/receipts/undo"] = post_receipts_undo
-POST_ROUTES["/api/tasks/rebuild"] = post_tasks_rebuild
+POST_ROUTES["/api/tasks/rebuild"] = post_tasks_rebuild  # UNROUTED BY EITHER UI
 POST_ROUTES["/api/tasks/meta"] = post_tasks_meta
 POST_ROUTES["/api/rules/triage"] = post_rules_triage
 POST_ROUTES["/api/rules/recluster"] = post_rules_recluster
@@ -3859,6 +3313,22 @@ def _discover_loop(db_path):
             if newsess or ticks % 15 == 0:
                 from fable.graph import build_edges
                 build_edges(db_path)
+            # tag-analytics refresh — this is what keeps /api/tags off the read
+            # path. Same ~5 min cadence as the graph above: the carder writes
+            # thread_tags continuously, so the vocabulary moves all day. Guarded
+            # by a fingerprint, so a tick with no tag churn costs one cheap
+            # SELECT and returns {"skipped": True}.
+            if newsess or ticks % 15 == 0:
+                try:
+                    refresh_tag_analytics(db_path)
+                except Exception as e:
+                    try:
+                        from fable import logs
+                        logs.log_event(db_path, "tags", "warn",
+                                       "tag analytics refresh failed",
+                                       repr(e)[:160])
+                    except Exception:
+                        pass
             # task-ledger refresh — the carder keeps adding idea/feature items, so the
             # materialized backlog drifts (it once froze at a stale 8-project / 2.3k-task
             # snapshot). Re-materialize on a new session and every ~30 min so the Tasks
@@ -3990,6 +3460,22 @@ def serve(db_path: str, port: int = 8765, open_browser: bool = True):
                      daemon=True).start()
     threading.Thread(target=_discover_loop, args=(db_path,),
                      daemon=True).start()
+    # Materialize file_touches ONCE if this index predates the table. Until it
+    # completes, edited_files() keeps using the legacy vault scan, so the Files
+    # surface is correct throughout — just slow, exactly as it was before.
+    # Backgrounded because the pass takes ~20s on a mature archive and nothing
+    # should wait on it; chunked inside so it never holds the writer lock long
+    # enough to stall a hook.
+    def _touches_backfill():
+        try:
+            from fable.filetime import ensure_file_touches
+            r = ensure_file_touches(db_path)
+            if not r.get("skipped"):
+                logs.log_event(db_path, "index", "info",
+                               "file_touches backfilled", json.dumps(r))
+        except Exception:
+            pass
+    threading.Thread(target=_touches_backfill, daemon=True).start()
     # pre-build the Time-travel file list in the background so the picker is ready
     # before the user opens it — the request handler never runs the slow vault scan
     _FT_FILELIST["computing"] = True

@@ -619,8 +619,9 @@ def build_parser():
     sp.set_defaults(fn=lambda a: __import__(
         "fable.mute", fromlist=["cmd_mute"]).cmd_mute(a))
 
-    sp = sub.add_parser("protocol-gate", help="enforce the Claude Memory Protocol: "
-                        "block a substantive turn with no [[wikilinks]] (on|off|status)")
+    sp = sub.add_parser("protocol-gate", help="Claude Memory Protocol: inject the "
+                        "externalisation + [[wikilink]] density brief each turn, and "
+                        "log turns that fall short (on|off|status). Never blocks.")
     sp.add_argument("action", nargs="?", default="status",
                     choices=["on", "off", "status"])
     sp.set_defaults(fn=_cmd_protocol_gate)

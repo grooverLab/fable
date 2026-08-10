@@ -387,10 +387,20 @@ def test_empty_taxonomy_does_not_crash_the_dashboard():
     because build() guaranteed a seeded taxonomy. With the fabrication removed
     an empty corpus indexes undefined and renderVals throws - which takes out
     every page, not just Tags. The runtime harness caught this before it
-    shipped; this pins it."""
+    shipped; this pins it.
+
+    THE GUARD MOVED, THE INVARIANT DID NOT. bktCounts counted tag buckets over
+    this.threads - the 200 most recent cards - and the strip labelled the result
+    as the whole taxonomy, so it was replaced by _tagstats (corpus-wide, from
+    /api/tags). The empty case is now carried by the busiest null-check instead
+    of `bktCounts[0]||['-']`. Re-proved by executing renderVals with an empty
+    taxonomy three ways (tags loaded but empty / loaded with no _tagstats / not
+    loaded at all): no throw, and every tile degrades to the NA dash."""
     ui = open(UI, encoding="utf-8").read()
-    assert "(bktCounts[0]||['-'])[0]" in ui, (
+    assert "value:(tagStatsReady&&_tg.busiest)?_tg.busiest:NA" in ui, (
         "busiest-bucket must survive an empty taxonomy")
+    assert "bktCounts[0][0]" not in ui, (
+        "busiest-bucket must never index the first bucket unguarded")
 
 
 def test_liveness_uses_file_mtime_not_the_indexed_timestamp():
@@ -475,3 +485,44 @@ def test_the_analyze_refetch_is_not_hammering_a_slow_endpoint():
     assert "const REFETCH_S=30;" in body, (
         "the refetch interval must stay well above the endpoint's measured "
         "6.48s cost")
+
+
+def test_prune_reports_completion_durably():
+    """A 2.6s toast was the ONLY signal that a destructive, multi-second
+    operation had finished - and it took the outcome with it when it faded.
+
+    Worse, a REFUSAL looked the same as nothing happening. The evict gate
+    declines to slim records it cannot prove are vaulted, which is correct and
+    normal on a live session, but it surfaced as a generic "internal error"
+    that vanished just as fast. A prune that deliberately changed nothing was
+    indistinguishable on screen from one that worked.
+
+    So the outcome is now recorded in state and rendered until the next run,
+    and a refusal says NOTHING WAS CHANGED plus the gate's actual reason."""
+    ui = open(UI, encoding="utf-8").read()
+    assert "prDone:{ok:true" in ui, "success must be recorded, not only toasted"
+    # BOTH failure paths, asserted distinctly. A generic `ok:false` check passed
+    # while the server-refusal branch was deleted, because the network-failure
+    # branch also matches - the mutation went undetected until this was split.
+    assert "msg:(r&&r.error)||'slim failed'" in ui, (
+        "a SERVER refusal (the evict gate declining) must be recorded")
+    assert "msg:'the request never completed'" in ui, (
+        "a NETWORK failure must be recorded and distinguishable from a refusal")
+    assert "NOT SLIMMED" in ui and "NOTHING WAS CHANGED" in ui, (
+        "a refusal must state plainly that the transcript is untouched")
+    assert "the request never completed" in ui, (
+        "a network failure must be distinguishable from a server refusal")
+    for tok in ("prDone", "prDoneTitle", "prDoneDetail", "prDoneColor"):
+        assert "{{ %s }}" % tok in ui or tok + "," in ui, (
+            "%s must reach the template" % tok)
+
+
+def test_the_refusal_reason_is_not_swallowed():
+    """The gate's message is the actionable part - "12 records have no
+    immutable copy" tells the user why, "internal error" does not."""
+    ui = open(UI, encoding="utf-8").read()
+    i = ui.index("const prDoneDetail=")
+    block = ui[i:i + 700]
+    assert "_prD.msg" in block, (
+        "the server's refusal reason must be rendered, not replaced with a "
+        "generic string")

@@ -21,7 +21,7 @@ from tests.helpers import rec, write_jsonl
 LONG_PROSE = ("This is a substantive answer that runs well past the four "
               "hundred character floor the protocol gate uses to decide a reply "
               "is worth checking, and it deliberately contains no wikilink tags "
-              "at all, so an enabled gate must block it. Padding follows to "
+              "at all, so an enabled gate must record a shortfall. Padding "
               "clear the threshold with room to spare: the gate counts prose "
               "characters after fenced and inline code have been stripped out, "
               "so plain sentences like this one are exactly what it measures.")
@@ -151,14 +151,19 @@ class TestMuteSilencesOutput(MuteBase):
                        "transcript_path": self.live})
         self.assertFalse(gate.pending(self.dbpath, "s-mute"))
 
-    def test_stop_gate_blocks_unmuted_but_not_muted(self):
+    def test_stop_never_blocks_the_turn(self):
+        """The protocol gate used to return block_stop here. Stop fires AFTER the
+        reply has streamed, so blocking could not un-print it - it only forced a
+        second full answer and billed the user twice for one reply. Enforcement
+        moved to the UserPromptSubmit notice, which states the bar before the
+        model writes; Stop measures and never blocks, muted or not."""
         from fable import mute, paths
         paths.save_config({"protocol_gate": True})
         stop = {"hook_event_name": "Stop", "session_id": "s-mute",
                 "transcript_path": self.live}
-        self.assertIn("block_stop", self.hook(stop))     # gate is live
+        self.assertNotIn("block_stop", self.hook(stop))
         mute.set_muted("s-mute", True)
-        self.assertNotIn("block_stop", self.hook(stop))  # and mute lifts it
+        self.assertNotIn("block_stop", self.hook(stop))
 
     def test_pretooluse_denies_fable_recall_tools_when_muted(self):
         from fable import mute

@@ -62,6 +62,60 @@ def _scan_blocks(obj):
     return ",".join(kinds), text_bytes, has_images
 
 
+# Tools whose input names a file. Read is included because the Files surface
+# counts "files Claude actually touched", not only the ones it changed —
+# fable.filetime.edited_files has always used EDIT_TOOLS | {"Read"}.
+TOUCH_TOOLS = ("Edit", "Write", "MultiEdit", "NotebookEdit", "Read")
+
+
+def scan_file_touches(obj):
+    """[(path, tool)] named by this record's tool_use blocks — the same pull
+    fable.filetime.edited_files does at read time, done ONCE here instead.
+
+    The caller already holds the parsed record, so this costs a walk over
+    content blocks and no disk at all. Deliberately mirrors edited_files'
+    accept rule (file_path or path, str, from a TOUCH_TOOLS tool_use) so the
+    materialized answer and the legacy scan cannot disagree."""
+    msg = obj.get("message")
+    content = msg.get("content") if isinstance(msg, dict) else None
+    if not isinstance(content, list):
+        return []
+    out = []
+    for block in content:
+        if not (isinstance(block, dict) and block.get("type") == "tool_use"
+                and block.get("name") in TOUCH_TOOLS):
+            continue
+        inp = block.get("input") or {}
+        fp = inp.get("file_path") or inp.get("path")
+        if fp and isinstance(fp, str):
+            out.append((fp, block["name"]))
+    return out
+
+
+def _upsert_file_touches(conn, uuid, obj):
+    """Replace this record's file_touches rows. Re-indexing the same uuid must
+    not double-count, so the record's rows are cleared first — the whole table
+    is derived data and can be rebuilt from the vault at any time.
+
+    Best-effort: a failure here must never abort indexing. Losing a touch row
+    only sends the Files surface down its legacy fallback scan; losing the
+    record itself would lose the transcript."""
+    try:
+        touches = scan_file_touches(obj)
+        conn.execute("DELETE FROM file_touches WHERE uuid = ?", (uuid,))
+        if not touches:
+            return
+        counts = {}
+        for fp, tool in touches:
+            counts[(fp, tool)] = counts.get((fp, tool), 0) + 1
+        conn.executemany(
+            "INSERT INTO file_touches(uuid, path, tool, n) VALUES(?,?,?,?) "
+            "ON CONFLICT(uuid, path, tool) DO UPDATE SET n=excluded.n",
+            [(uuid, fp, tool, n) for (fp, tool), n in counts.items()])
+    except Exception:
+        pass
+
+
 def _file_row(conn, path: str, immutable: bool, session_id=None, project=None):
     """Return (file_id, needs_scan)."""
     st = os.stat(path)
@@ -133,6 +187,9 @@ def _upsert_record(conn, obj, file_id, lineno, offset, length,
          usage.get("input_tokens"), usage.get("output_tokens"),
          usage.get("cache_read_input_tokens"),
          usage.get("cache_creation_input_tokens")))
+    # derive the file-touch rows from the SAME parsed object, so the Files
+    # surface never has to re-read this record's span from disk again
+    _upsert_file_touches(conn, uuid, obj)
 
 
 def _index_one(conn, obj, file_id, lineno, offset, length, stats,

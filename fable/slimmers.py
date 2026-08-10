@@ -42,6 +42,39 @@ def _bytes(obj):
         return 0
 
 
+def _savings(block, key):
+    """Bytes that slimming THIS block for THIS category will actually reclaim.
+
+    THE SINGLE SOURCE OF TRUTH, and the reason this exists: analyze() used to
+    count the whole tool_use block (`_bytes(b)`) while apply() replaced only
+    three keys inside it. On a real 112.9 MB transcript the preview promised
+    412.6 KB of superseded edits and apply could remove 7.6 KB - 2% - because
+    those blocks had been slimmed in earlier passes and their payload now lives
+    in fields apply never touches. It was re-stubbing stubs while the UI
+    reported the full amount.
+
+    A counter and a remover that measure different things WILL drift. So both
+    call this, and a category's estimate is by construction what its apply
+    branch will do - including the stub it writes back, which is not free.
+    """
+    if key == "thinking":
+        if "thinking" not in block:
+            return 0
+        return max(0, _bytes(block["thinking"]) - _bytes(_STUB))
+    if key == "dup_reads":
+        if "content" not in block:
+            return 0
+        return max(0, _bytes(block["content"]) - _bytes(_STUB))
+    if key == "superseded":
+        inp = block.get("input") or {}
+        total = 0
+        for k in ("old_string", "new_string", "content"):
+            if k in inp:
+                total += max(0, _bytes(inp[k]) - _bytes(_STUB))
+        return total
+    return 0
+
+
 def _cat(key, label, why, default):
     return {"key": key, "label": label, "why": why, "default": default,
             "bytes": 0, "count": 0, "uuids": []}
@@ -73,7 +106,7 @@ def analyze(messages):
                 continue
             t = b.get("type")
             if t == "thinking" and not b.get("signature"):
-                thinking["bytes"] += _bytes(b)
+                thinking["bytes"] += _savings(b, "thinking")
                 thinking["count"] += 1
                 thinking["uuids"].append(uuid)
             elif t == "tool_use":
@@ -96,14 +129,14 @@ def analyze(messages):
     # dup reads: every result except the latest, per file
     for rs in reads.values():
         for b, uuid in rs[:-1]:
-            dup["bytes"] += _bytes(b)
+            dup["bytes"] += _savings(b, "dup_reads")
             dup["count"] += 1
             dup["uuids"].append(uuid)
 
     # superseded edits: every edit except the latest, per file
     for es in edits.values():
         for b, uuid in es[:-1]:
-            sup["bytes"] += _bytes(b)
+            sup["bytes"] += _savings(b, "superseded")
             sup["count"] += 1
             sup["uuids"].append(uuid)
 
@@ -231,7 +264,17 @@ def apply_session(live_path, selected, backup_dir=None, db_path=None,
     tmp = live + ".fbtmp"
     with open(tmp, "w", encoding="utf-8") as f:
         for m in new_msgs:
-            f.write(json.dumps(m, ensure_ascii=False) + "\n")
+            # separators MATTERS. Claude Code writes compact JSONL; json.dumps
+            # defaults to ", " and ": ", adding two bytes at every key and every
+            # array element. Re-serialising 37,799 records that way added
+            # +2.85 MB - MORE than the prune removes, so a "successful" prune
+            # reported blocks_slimmed=2782 and left the file 3 MB BIGGER.
+            # Measured on the real 112.9 MB transcript:
+            #     as written by Claude Code   112.94 MB
+            #     re-dumped, default seps     115.78 MB   (+2.85)
+            #     re-dumped, compact seps     112.63 MB   (-0.31)
+            f.write(json.dumps(m, ensure_ascii=False,
+                               separators=(",", ":")) + "\n")
     os.replace(tmp, live)
     reindexed = False
     if db_path:

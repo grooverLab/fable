@@ -1,7 +1,13 @@
 """Prune slimmers: per-category detection (read-only analysis)."""
+import os
+import shutil
+import tempfile
 import unittest
 
+from fable import slimmers
 from fable.slimmers import analyze
+from tests.helpers import (rec, tool_result_block, tool_use_block,
+                           write_jsonl)
 
 
 def msg(uuid, content):
@@ -182,3 +188,169 @@ class TestApplySessionFatModel(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestPruneNeverGrowsTheFile(unittest.TestCase):
+    """A prune that makes the transcript BIGGER is the worst possible outcome:
+    it reports success, stubs real content, and costs the user context.
+
+    That shipped. apply_session rewrote every record with json.dumps(...) and no
+    `separators`, so Python's default ", " / ": " added two bytes at every key
+    and every array element. Measured on a real 112.9 MB transcript with 37,799
+    records:
+
+        as Claude Code wrote it        112.94 MB
+        re-dumped, default separators  115.78 MB   (+2.85)
+        re-dumped, compact separators  112.63 MB   (-0.31)
+
+    So a prune reporting blocks_slimmed=2782 left the file 3.03 MB LARGER.
+    Nothing failed and nothing logged - the UI just showed a before/after that
+    barely moved, which read as "prune is broken".
+
+    The invariant is simple and absolute: slimming may never increase size.
+    """
+
+    def _session(self, n_dupes=6):
+        """Duplicate reads of one file - the category prune targets by default.
+        rec() has no `blocks` kwarg; blocks append to message.content, which is
+        how tests/test_compose.py does it."""
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        objs = [rec("u1", "p1", None, "user", text="read the loader twice",
+                    extra={"sessionId": "s1"})]
+        prev = "u1"
+        for i in range(n_dupes):
+            a = rec("a%d" % i, None, prev, "assistant", extra={"sessionId": "s1"})
+            a["message"]["content"].append(
+                tool_use_block("t%d" % i, "Read", {"file_path": "/x/loader.py"}))
+            objs.append(a)
+            t = rec("r%d" % i, None, a["uuid"], "user", extra={"sessionId": "s1"})
+            t["message"]["content"] = [
+                tool_result_block("t%d" % i, "LOADER CONTENTS " * 400)]
+            objs.append(t)
+            prev = t["uuid"]
+        return write_jsonl(os.path.join(d, "live.jsonl"), objs)
+
+    def test_slimming_never_increases_file_size(self):
+        p = self._session()
+        before = os.path.getsize(p)
+        rep = slimmers.analyze_session(p)
+        keys = [c["key"] for c in rep.get("categories", []) if c.get("default")]
+        slimmers.apply_session(p, keys, force=True)
+        after = os.path.getsize(p)
+        self.assertLessEqual(after, before,
+                             "prune GREW the file by %d bytes - re-serialisation "
+                             "bloat is exceeding what it removes" % (after - before))
+
+    def test_rewrite_uses_compact_separators(self):
+        """The specific defect, pinned. A rewrite without compact separators
+        re-inflates every record even when nothing is slimmed."""
+        import inspect
+        src = inspect.getsource(slimmers.apply_session)
+        self.assertIn('separators=(",", ":")', src,
+                      "the rewrite must emit compact JSONL like Claude Code "
+                      "does; default separators add 2 bytes per key")
+
+    def test_a_no_op_prune_does_not_inflate(self):
+        """Selecting NOTHING must leave the file no larger. This is the purest
+        form of the bug: pure re-serialisation, zero content removed."""
+        p = self._session()
+        before = os.path.getsize(p)
+        slimmers.apply_session(p, [], force=True)
+        after = os.path.getsize(p)
+        self.assertLessEqual(after, before,
+                             "a no-op prune inflated the file by %d bytes"
+                             % (after - before))
+
+
+class TestEstimateMatchesReality(unittest.TestCase):
+    """The preview must promise what apply will actually deliver.
+
+    It did not. analyze() counted the WHOLE tool_use block while apply()
+    replaced only three keys inside it. Measured on a real 112.9 MB transcript:
+
+        superseded edits, analyzer counted   412.6 KB
+        superseded edits, apply could remove   7.6 KB   -> 2%
+
+    Those blocks had been slimmed in earlier passes, so their payload now lived
+    in fields apply never touches: it was re-stubbing stubs while the UI
+    reported the full amount. The user read the unmoving before/after as
+    "prune is broken", which is a fair reading of a preview that lies.
+
+    A counter and a remover that measure different things WILL drift, so both
+    now call _savings() and the estimate is by construction what apply does -
+    including the stub written back, which is not free.
+    """
+
+    def _fixture(self, n_edits=4, n_reads=3, size=5000):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        big = "X" * size
+        objs = [rec("u1", "p1", None, "user", text="go", extra={"sessionId": "s1"})]
+        prev = "u1"
+        for i in range(n_edits):                    # n-1 superseded
+            a = rec("a%d" % i, None, prev, "assistant", extra={"sessionId": "s1"})
+            a["message"]["content"].append(tool_use_block(
+                "t%d" % i, "Edit",
+                {"file_path": "/x/f.py", "old_string": big, "new_string": big}))
+            objs.append(a)
+            prev = a["uuid"]
+        for i in range(n_reads):                    # n-1 duplicate reads
+            a = rec("r%d" % i, None, prev, "assistant", extra={"sessionId": "s1"})
+            a["message"]["content"].append(
+                tool_use_block("R%d" % i, "Read", {"file_path": "/x/g.py"}))
+            objs.append(a)
+            t = rec("res%d" % i, None, a["uuid"], "user", extra={"sessionId": "s1"})
+            t["message"]["content"] = [tool_result_block("R%d" % i, big)]
+            objs.append(t)
+            prev = t["uuid"]
+        return write_jsonl(os.path.join(d, "live.jsonl"), objs)
+
+    def test_prediction_matches_bytes_actually_removed(self):
+        p = self._fixture()
+        rep = slimmers.analyze_session(p)
+        pred = sum(c["bytes"] for c in rep["categories"]
+                   if c["key"] in ("dup_reads", "superseded"))
+        self.assertGreater(pred, 10_000,
+                           "fixture produced nothing to reclaim - the comparison "
+                           "below would pass on two zeros")
+        before = os.path.getsize(p)
+        slimmers.apply_session(p, ["dup_reads", "superseded"], force=True)
+        actual = before - os.path.getsize(p)
+        # Both sides come from the same _savings(), so they agree to within JSON
+        # framing - removing bytes inside a record shifts the surrounding
+        # structure by a few bytes. Measured drift on this fixture: 6 bytes in
+        # 39,712 (0.015%). 1% is a generous ceiling that still fails hard on the
+        # real defect, which was 4,900% over.
+        drift = abs(pred - actual) / float(max(pred, 1))
+        self.assertLess(drift, 0.01,
+                        "preview promised %d bytes, apply removed %d (%.1f%% off)"
+                        % (pred, actual, drift * 100))
+
+    def test_already_stubbed_blocks_promise_nothing(self):
+        """The specific 2%-delivery case: re-running a prune must not re-count
+        content that is already a stub."""
+        p = self._fixture()
+        slimmers.apply_session(p, ["dup_reads", "superseded"], force=True)
+        rep = slimmers.analyze_session(p)          # second pass
+        again = sum(c["bytes"] for c in rep["categories"]
+                    if c["key"] in ("dup_reads", "superseded"))
+        self.assertEqual(again, 0,
+                         "a second prune still promises %d bytes it cannot "
+                         "remove - the estimator is counting stubs" % again)
+
+    def test_the_estimate_never_exceeds_what_apply_removes(self):
+        """The asymmetry that matters: over-promising looks like a broken
+        prune, under-promising merely looks modest."""
+        for size in (200, 2000, 20000):
+            p = self._fixture(size=size)
+            rep = slimmers.analyze_session(p)
+            pred = sum(c["bytes"] for c in rep["categories"]
+                       if c["key"] in ("dup_reads", "superseded"))
+            before = os.path.getsize(p)
+            slimmers.apply_session(p, ["dup_reads", "superseded"], force=True)
+            actual = before - os.path.getsize(p)
+            self.assertLessEqual(pred, actual * 1.01,
+                                 "size=%d: promised %d, removed %d - the preview "
+                                 "must never overstate what apply delivers"
+                                 % (size, pred, actual))

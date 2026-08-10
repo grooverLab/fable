@@ -120,9 +120,38 @@ const TEXT_TOKENS = (function () {
   return text;
 })();
 
-const VIEWS = ['overview', 'recall', 'thread', 'timeline', 'files', 'graph',
-               'tasks', 'rules', 'skills', 'tags', 'telemetry', 'costs',
-               'logs', 'prune', 'curate', 'editor', 'settings'];
+/* Two kinds of `{{ x }}` are NOT component tokens and must never be reported
+ * missing. Both are DERIVED from the template, never hand-listed, so they
+ * cannot drift out of step with it - a stale hardcoded allowlist is how an
+ * approximate checker starts crying wolf and buries the one real hit.
+ *
+ *   LITERALS  `hint-placeholder-val="{{ true }}"` - a JS literal, not a token.
+ *   ALIASES   `<sc-for list="{{ xs }}" as="d">…{{ d }}` - the loop variable is
+ *             bound by the runtime, so renderVals never returns it.
+ *
+ * An alias that IS also a returned token (e.g. `q`, which is both a loop alias
+ * in the backfill queue and the recall query string) still gets the
+ * undefined-check below; only the "absent from vals" report is suppressed. */
+const LITERALS = new Set(['true', 'false', 'null', 'undefined']);
+const LOOP_ALIASES = (function () {
+  const src = fs.readFileSync(UI, 'utf8');
+  const out = new Set();
+  let m;
+  const re = /\bas="([A-Za-z_$][\w$]*)"/g;
+  while ((m = re.exec(src))) out.add(m[1]);
+  return out;
+})();
+
+/* The views the nav can reach. This MUST match the component's own list (the
+ * `VIEWS` const in its state initialiser, which validates the persisted tab) -
+ * it is the source of truth, and a name that is not in it exercises nothing.
+ * The list shipped here for months read thread/timeline/files/tags/costs/logs/
+ * curate: SEVEN names that do not exist, while memory/activity/vault/
+ * timetravel/loom/triage/backfill - the seven views that DO - were never once
+ * driven, so their view-gated loader branches went untested. */
+const VIEWS = ['overview', 'recall', 'memory', 'tasks', 'telemetry', 'graph',
+               'activity', 'vault', 'timetravel', 'loom', 'editor', 'triage',
+               'rules', 'skills', 'prune', 'backfill', 'settings'];
 
 function run() {
   const Cls = makeComponent();
@@ -147,17 +176,29 @@ function run() {
         continue;
       }
       tokenCount = Math.max(tokenCount, Object.keys(vals).length);
-      // A token whose value is undefined renders empty AND logs "never
-      // resolved" - the {{ r.op }} failure mode. But support.js only warns on
-      // TEXT interpolation (`if (v === void 0)` in walkText); an undefined in
-      // sc-if value="{{ x }}" is legitimate and means false. The 7 tooltip
-      // tokens (gTip, tlTip, winTip, ftTip, triTip, teleTip, tagTip) are
+      // A token the template interpolates as TEXT must resolve. support.js only
+      // warns on text interpolation (`if (v === void 0)` in walkText); an
+      // undefined in sc-if value="{{ x }}" is legitimate and means false. The 7
+      // tooltip tokens (gTip, tlTip, winTip, ftTip, triTip, teleTip, tagTip) are
       // conditional-only and undefined by design when nothing is hovered, so
       // flagging every undefined would be 119 false positives - noise that
       // buries the one real hit, which is exactly how {{ r.op }} survived.
-      for (const [k, v] of Object.entries(vals)) {
-        if (v === undefined && TEXT_TOKENS.has(k)) {
-          failures.push([view, 'token ' + k + ' is undefined in a text position']);
+      //
+      // DRIVE THE LOOP FROM THE TEMPLATE, NOT FROM vals. This used to iterate
+      // Object.entries(vals) and test `v === undefined`, which can only ever see
+      // keys renderVals actually RETURNED - so a token the template needs and
+      // renderVals does not return was never iterated and never reported. That is
+      // the whole failure class the harness exists to catch, and it was invisible:
+      // deleting `vStatFiles` from the return object left the suite green, moving
+      // only the (unasserted) token count 563 -> 562. Iterating TEXT_TOKENS turns
+      // an absent key into a failure, which is what the browser would render as an
+      // empty span.
+      for (const t of TEXT_TOKENS) {
+        if (!(t in vals)) {
+          if (LITERALS.has(t) || LOOP_ALIASES.has(t)) continue;   // not a token
+          failures.push([view, 'token ' + t + ' is used as text but renderVals never returns it']);
+        } else if (vals[t] === undefined) {
+          failures.push([view, 'token ' + t + ' is undefined in a text position']);
         }
       }
     } catch (e) {

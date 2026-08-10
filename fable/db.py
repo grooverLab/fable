@@ -221,6 +221,23 @@ CREATE TABLE IF NOT EXISTS embeddings(
   backend TEXT,
   PRIMARY KEY(prompt_id, kind)
 );
+
+-- Which file each tool_use touched, extracted ONCE at index time.
+-- Before this, the Files surface re-derived the same answer on every read:
+-- a full scan of the FTS table (content LIKE '%Edit%' cannot use a full-text
+-- index) followed by a seek+read+json.loads of ~68k record spans from disk —
+-- 6.8s, growing with the corpus, and memoised behind a key (COUNT(*) FROM
+-- records) that changes on EVERY indexed turn, so the memo was cold exactly
+-- while someone was working. The indexer already parses each record and walks
+-- its content blocks for block_kinds, so capturing the path there is free.
+CREATE TABLE IF NOT EXISTS file_touches(
+  uuid TEXT NOT NULL,
+  path TEXT NOT NULL,
+  tool TEXT NOT NULL,
+  n    INTEGER NOT NULL DEFAULT 1,
+  PRIMARY KEY(uuid, path, tool)
+);
+CREATE INDEX IF NOT EXISTS idx_file_touches_path ON file_touches(path);
 """
 
 

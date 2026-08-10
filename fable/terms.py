@@ -223,17 +223,57 @@ def index_terms(db_path: str, top_k: int = 12, force: bool = False) -> dict:
             for score, ph, tf in scored[:top_k]:
                 rows.append((ph, "concept", pid, tf, score))
 
-        # chunked commits: never hold the single write lock for seconds (that
-        # starved other writers — Rules recluster, the live carder — into
-        # 'database is locked'). Each chunk releases the lock in ~ms so
-        # concurrent sessions can interleave.
-        conn.execute("DELETE FROM terms")
+        # SHADOW TABLE + ATOMIC SWAP.
+        #
+        # This used to be `DELETE FROM terms; commit()` and then chunked
+        # INSERTs. The chunking is right and stays - one long transaction held
+        # the single write lock for seconds and starved the Rules recluster and
+        # the live carder into 'database is locked'. The bug was committing the
+        # DELETE separately: that PUBLISHES an empty table, and the refill walks
+        # threads in per_thread order, so a project whose threads land late
+        # stays empty for most of the rebuild.
+        #
+        # Measured on a clone of the real 1.7 GB index: 142 of 327
+        # project-scoped facet polls returned EMPTY - a 13.7s blackout inside
+        # an 88s rebuild. A global count never sees it (0/755), because the
+        # expensive extraction happens BEFORE the delete; only project-scoped
+        # readers do. That is why it went unnoticed.
+        #
+        # It matters because nothing errors. recall.search's operative/target
+        # facets filter `prompt_id IN (SELECT ... FROM terms ...)`, so an empty
+        # table yields zero hits and the agent concludes no prior work exists
+        # and redoes it. The scout's df floor and /api/facets degrade the same
+        # silent way.
+        #
+        # Building into a shadow table keeps the chunked commits (lock released
+        # every ~ms, starvation still prevented) while readers keep seeing the
+        # COMPLETE old table. The swap is one tiny transaction holding the
+        # writer lock for milliseconds. Cost is transient double disk for the
+        # rows, which is the right trade against silently wrong recall.
+        conn.execute("DROP TABLE IF EXISTS terms_new")
+        conn.execute("""CREATE TABLE terms_new(
+            term TEXT NOT NULL,
+            kind TEXT NOT NULL
+                CHECK(kind IN ('operative','target','concept','wikilink')),
+            prompt_id TEXT NOT NULL,
+            count INTEGER NOT NULL DEFAULT 0,
+            score REAL NOT NULL DEFAULT 0,
+            PRIMARY KEY(term, kind, prompt_id))""")
         conn.commit()
         for i in range(0, len(rows), 2000):
             conn.executemany(
-                "INSERT OR REPLACE INTO terms(term, kind, prompt_id, count, "
+                "INSERT OR REPLACE INTO terms_new(term, kind, prompt_id, count, "
                 "score) VALUES(?,?,?,?,?)", rows[i:i + 2000])
             conn.commit()
+        # publish: readers see the whole old table or the whole new one.
+        # BEGIN IMMEDIATE takes the write lock up front so the swap cannot
+        # interleave with another writer mid-rename.
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute("DROP TABLE terms")
+        conn.execute("ALTER TABLE terms_new RENAME TO terms")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_terms_prompt "
+                     "ON terms(prompt_id)")
+        conn.commit()
         stats = {"threads": len(per_thread), "terms": len(rows)}
         # Fingerprint AFTER the write, and re-read it rather than reusing the
         # value from the top: the rebuild itself commits, and a concurrent

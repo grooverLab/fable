@@ -191,3 +191,97 @@ class TestThreadConcepts(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestRebuildNeverPublishesEmpty(unittest.TestCase):
+    """A rebuild must never expose a partially-filled terms table.
+
+    The old code did `DELETE FROM terms; commit()` and THEN refilled in chunks.
+    That commit published the empty state, and because the refill walks threads
+    in per_thread order, a project whose threads land late stayed empty for most
+    of the rebuild. Measured on a clone of the real 1.7 GB index: 142 of 327
+    project-scoped facet polls returned EMPTY - a 13.7s blackout inside an 88s
+    rebuild. A GLOBAL count never sees it (0/755 polls), because the expensive
+    extraction happens before the delete; only project-scoped readers do.
+
+    Nothing errored. recall.search's operative/target facets filter
+    `prompt_id IN (SELECT ... FROM terms ...)`, so an empty table returns zero
+    hits and the agent concludes there is no prior work and redoes it. Silent
+    wrong answers are the worst failure mode for a memory tool.
+    """
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.db = os.path.join(self.dir, "fable.db")
+        conn = fdb.connect(self.db, create=True)
+        # enough threads that a chunked refill spans several commits
+        for t in range(60):
+            pid = "p%02d" % t
+            conn.execute(
+                "INSERT INTO fts(uuid, prompt_id, kind, content) VALUES(?,?,?,?)",
+                ("u%02d" % t, pid, "text",
+                 "decided to refactor the loader and fix the parser %d" % t))
+        conn.commit()
+        conn.close()
+
+    def tearDown(self):
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def test_a_reader_never_sees_an_empty_table_mid_rebuild(self):
+        """The invariant, stated as a reader experiences it. Polls throughout a
+        real rebuild and fails if the table is ever observed empty."""
+        import sqlite3
+        import threading
+        index_terms(self.db)                       # seed a populated table
+        before = sqlite3.connect(self.db).execute(
+            "SELECT COUNT(*) FROM terms").fetchone()[0]
+        self.assertGreater(before, 0, "fixture produced no terms to protect")
+
+        stop = threading.Event()
+        seen_empty = []
+
+        def poll():
+            c = sqlite3.connect("file:%s?mode=ro" % self.db, uri=True)
+            while not stop.is_set():
+                try:
+                    if c.execute("SELECT COUNT(*) FROM terms").fetchone()[0] == 0:
+                        seen_empty.append(1)
+                except sqlite3.OperationalError:
+                    # the table momentarily not existing is the same defect
+                    seen_empty.append(1)
+            c.close()
+
+        th = threading.Thread(target=poll, daemon=True)
+        th.start()
+        try:
+            index_terms(self.db, force=True)
+        finally:
+            stop.set()
+            th.join(timeout=5)
+
+        self.assertEqual(
+            seen_empty, [],
+            "a reader observed an EMPTY terms table during the rebuild - "
+            "faceted recall returns zero hits with no error while this holds")
+
+    def test_the_shadow_table_is_not_left_behind(self):
+        """A leftover terms_new would silently double disk on every rebuild."""
+        import sqlite3
+        index_terms(self.db, force=True)
+        c = sqlite3.connect(self.db)
+        left = c.execute("SELECT name FROM sqlite_master WHERE name LIKE "
+                         "'%terms_new%'").fetchall()
+        c.close()
+        self.assertEqual(left, [], "shadow table survived the swap")
+
+    def test_the_prompt_index_survives_the_swap(self):
+        """ALTER TABLE RENAME does not carry indexes; losing idx_terms_prompt
+        would turn every per-thread term lookup into a scan."""
+        import sqlite3
+        index_terms(self.db, force=True)
+        c = sqlite3.connect(self.db)
+        idx = {r[0] for r in c.execute(
+            "SELECT name FROM sqlite_master WHERE type='index' "
+            "AND tbl_name='terms'")}
+        c.close()
+        self.assertIn("idx_terms_prompt", idx)
