@@ -116,6 +116,29 @@ def _first_json_object(text: str):
     return None
 
 
+def _as_list(v):
+    """Coerce a list-shaped field, tolerating a model that sends a bare string.
+
+    `[str(x) for x in v]` over a STRING iterates CHARACTERS, so a model that
+    answers "Verify offsets on the live file" instead of ["Verify offsets ..."]
+    was silently shredded into 33 single-character lessons. Measured on the real
+    index before this fix: 2,738 of nemotron-nano-9b-v2's 2,742 quality-gate
+    drops were exactly these fragments, and they filled 49% of the card_drops
+    triage queue - noise that buries the genuine drops it exists to surface.
+
+    The gate caught every fragment (the corpus stayed clean), but it cost a
+    repair re-prompt on nearly every card and made a well-behaved model look
+    like it failed 43% of the time. Accept the string as ONE item, which is what
+    the model meant."""
+    if v is None:
+        return []
+    if isinstance(v, str):
+        return [v] if v.strip() else []
+    if isinstance(v, (list, tuple, set)):
+        return list(v)
+    return [v]                      # a number/dict: one item, not iterated
+
+
 def parse_card(text: str) -> dict:
     obj = _first_json_object(text)
     if obj is None:
@@ -125,20 +148,21 @@ def parse_card(text: str) -> dict:
     card = {
         "title": str(obj.get("title", "")).strip()[:120],
         "type": str(obj.get("type", "")).strip().lower(),
-        "topics": [str(t) for t in obj.get("topics") or []],
-        "decisions": [str(d) for d in obj.get("decisions") or []],
-        "ideas": [str(x) for x in obj.get("ideas") or []],
-        "features": [str(x) for x in obj.get("features") or []],
-        "lessons": [str(x) for x in obj.get("lessons") or []],
-        "gotchas": [str(x) for x in obj.get("gotchas") or []],
-        "open_questions": [str(x) for x in obj.get("open_questions") or []],
-        "directives": [str(x) for x in obj.get("directives") or []],
-        "files": [str(f) for f in obj.get("files") or []],
+        "topics": [str(t) for t in _as_list(obj.get("topics"))],
+        "decisions": [str(d) for d in _as_list(obj.get("decisions"))],
+        "ideas": [str(x) for x in _as_list(obj.get("ideas"))],
+        "features": [str(x) for x in _as_list(obj.get("features"))],
+        "lessons": [str(x) for x in _as_list(obj.get("lessons"))],
+        "gotchas": [str(x) for x in _as_list(obj.get("gotchas"))],
+        "open_questions": [str(x) for x in _as_list(obj.get("open_questions"))],
+        "directives": [str(x) for x in _as_list(obj.get("directives"))],
+        "files": [str(f) for f in _as_list(obj.get("files"))],
         "outcome": str(obj.get("outcome", "")).strip(),
         "summary": str(obj.get("summary", "")).strip(),
-        "cues": [str(x) for x in obj.get("cues") or []],
+        "cues": [str(x) for x in _as_list(obj.get("cues"))],
         "salient_entities": [str(x).lower().strip() for x in
-                             obj.get("salient_entities") or [] if str(x).strip()],
+                             _as_list(obj.get("salient_entities"))
+                             if str(x).strip()],
         "tags": [],
     }
     card["tags"], card["tag_proposals"] = taxonomy.validate_tags(
@@ -399,6 +423,15 @@ def generate_card(db_path: str, prompt_id: str, provider="openrouter",
     # the old 1024 default truncates rich cards mid-JSON → parse failure. Give
     # generous headroom (callers may still override).
     chat_kw.setdefault("max_tokens", 4096)
+    # Per-model request params (see MODEL_PARAMS) are applied HERE rather than at
+    # the call sites, because the rotation picks the model and the callers never
+    # see which one won. A reasoning model with its defaults left in place fails
+    # in a way that is indistinguishable from being unable to follow the schema.
+    # setdefault, not overwrite: an explicit params= from a caller still wins.
+    if provider == "openrouter":
+        per_model = MODEL_PARAMS.get(chat_kw.get("model"))
+        if per_model:
+            chat_kw.setdefault("params", per_model)
     thread_text = render_thread(db_path, prompt_id,
                                 budget=THREAD_BUDGET_TOKENS, sentinel=False)
     prompt = PROMPT.format(thread=thread_text,
@@ -452,17 +485,45 @@ CARDER_GEN = 5  # gen 5 = widened gate — per-field critic + repair-or-drop on
 # every attempt - they answer, they just do not obey the output format. So this
 # list is ordered by instruction-following on the real prompt, and parameter
 # count is not a proxy for it. Re-run the bake-off before reordering.
+# RE-MEASURED 2026-08-10 (scripts/model_trial.py, 4 real threads incl. the hard
+# one). The 2026-07-29 verdict above was right about the OUTPUT and wrong about
+# the CAUSE: the giants were not ignoring the format, they were spending their
+# whole budget thinking and never reaching the JSON. Disabling reasoning turned
+# nemotron-3-super-120b from 0/9 fields into 4/4 cards on the same prompts. So
+# parameter count is not a proxy for instruction-following, but neither is a
+# bake-off that leaves a model's own defaults in place.
+#
+#   model                        cards  secs  grounded  summary
+#   nemotron-3-super-120b [nr]    4/4    40     97%      491 chars
+#   nemotron-nano-9b-v2           4/4    38     89%      221 chars
+#   nemotron-3-ultra-550b [nr]    3/4    52     96%      688 chars  (failed hard)
+#   ling-3.0-tiny                 0/4    12      -         -  (no-json: length)
+#
+# ling-3.0-flash led this list until OpenRouter moved it off the free tier
+# around 2026-08-06. ling-3.0-tiny is NOT its replacement: it runs out of
+# max_tokens before closing the JSON object on every thread tried.
 FREE_ROTATION = [
-    "inclusionai/ling-3.0-flash:free",   # 5/5, 8s - fastest that never failed
-    "nvidia/nemotron-nano-9b-v2:free",   # 5/5, 44s - richest cards (9.0/9)
+    "nvidia/nemotron-3-super-120b-a12b:free",  # 4/4, 97% grounded, 2.2x depth
+    "nvidia/nemotron-nano-9b-v2:free",   # 4/4, proven live: 274/276 in prod
+    "nvidia/nemotron-3-ultra-550b-a55b:free",  # deepest (688) but failed 1/4
     "openai/gpt-oss-20b:free",      # 3/5 and 93s: kept only as a last resort
     "google/gemma-4-31b-it:free",   # 429s hard, but the slug is alive — worth a shot
-    # RETIRED by OpenRouter — every one of these now 404s "unavailable for free,
-    # use the paid slug" (verified live 2026-07-26). Re-add only if they return:
+    # OFF THE FREE TIER — these are priced now, and the guard refuses them.
+    # Re-add only if OpenRouter puts them back (is_free_model checks PRICE):
+    #   inclusionai/ling-3.0-flash:free (went paid ~2026-08-06)
     #   openai/gpt-oss-120b:free · qwen/qwen3-coder:free · nex-agi/nex-n2-pro:free
     #   deepseek/deepseek-chat-v3.1:free · meta-llama/llama-3.3-70b-instruct:free
     #   glm-4.5-air:free · kimi-k2.6:free
 ]
+
+# Per-model request parameters, applied by generate_card so no call site has to
+# know. Without this a reasoning model is simply unusable: it burns the timeout
+# thinking and returns no JSON, which looks exactly like "cannot follow the
+# schema" and got both giants written off in the previous bake-off.
+MODEL_PARAMS = {
+    "nvidia/nemotron-3-super-120b-a12b:free": {"reasoning": {"enabled": False}},
+    "nvidia/nemotron-3-ultra-550b-a55b:free": {"reasoning": {"enabled": False}},
+}
 
 
 # Infrastructure faults, NOT evidence that a thread is unparseable. Counting
@@ -514,6 +575,65 @@ def _quarantined(conn) -> set:
         return {r[0] for r in rows}
     except Exception:
         return set()          # never let the guard block carding entirely
+
+
+BREAKER_MIN_FAILS = 25      # hard failures, no successes, before a model is
+#                             skipped. Measured 2026-08-10: nex-agi/nex-n2-pro
+#                             logged 2,351 attempts and ZERO successes (2,350
+#                             "other", 1 "parse" — not one transient) before it
+#                             fell out of rotation. At 25 the breaker would have
+#                             saved 2,326 pointless calls.
+BREAKER_WINDOW_HOURS = 24
+
+
+def breaker_open(conn) -> set:
+    """Models to skip: every recent attempt failed, none succeeded.
+
+    Distinct from _quarantined(), which is keyed on (thread, model) and catches
+    a poison-pill THREAD. This catches a dead MODEL — a slug that answers but
+    can never produce a card, which the rotation otherwise retries forever
+    because each individual failure looks ordinary.
+
+    Three things make it safe:
+
+    1. TRANSIENT FAILURES DO NOT COUNT. Rate limits, network faults and
+       overloads are what the rotation already handles, and counting them was a
+       real defect once (see _quarantined). A breaker that trips on a 429 would
+       disable a healthy model during a busy hour.
+    2. ONE SUCCESS CLOSES IT. The window needs SUM(ok)=0, so a model that works
+       at all is never skipped, however many failures sit beside it.
+    3. IT HEALS ITSELF. The window SLIDES, so old failures age out and the model
+       is tried again with no stored state and no reset path. A persisted
+       tripped-at flag was rejected for exactly that reason: a reset path that
+       is never exercised is a bug in waiting."""
+    try:
+        rp = ",".join("?" * len(TRANSIENT_REASONS))
+        rows = conn.execute(
+            "SELECT model, "
+            "  SUM(CASE WHEN ok = 0 AND COALESCE(reason,'') NOT IN (%s) "
+            "           THEN 1 ELSE 0 END) AS hard, "
+            "  COALESCE(SUM(ok), 0) AS good "
+            "FROM card_attempts WHERE ts > datetime('now', ?) AND model IS NOT NULL "
+            "GROUP BY model HAVING good = 0 AND hard >= ?" % rp,
+            TRANSIENT_REASONS + ("-%d hours" % BREAKER_WINDOW_HOURS,
+                                 BREAKER_MIN_FAILS)).fetchall()
+        return {r[0] for r in rows}
+    except Exception:
+        return set()          # never let the guard block carding entirely
+
+
+def usable_rotation(conn, rotation):
+    """`rotation` minus any model whose breaker is open — unless that would
+    leave nothing.
+
+    The breaker exists to ROUTE AROUND a dead model, not to become an outage
+    itself. If every model looks dead the honest response is to keep trying and
+    let the carder-down modal raise it, not to silently stop carding: an empty
+    rotation produces no attempts, and no attempts is indistinguishable from a
+    healthy idle carder."""
+    open_ = breaker_open(conn)
+    kept = [m for m in rotation if m not in open_]
+    return (kept or list(rotation)), (open_ if kept else set())
 
 
 def _is_rate_limited(err) -> bool:
@@ -788,6 +908,28 @@ def run_cards(db_path: str, limit: int = 0, min_tokens: int = 200,
     consecutive_failures = 0
     if provider == "openrouter":
         rotation = list(dict.fromkeys(([model] if model else []) + FREE_ROTATION))
+        # CIRCUIT BREAKER — drop any model that has failed every recent attempt.
+        # Without it the rotation retries a dead slug indefinitely, because each
+        # individual failure looks ordinary: nex-agi/nex-n2-pro burned 2,351
+        # attempts for zero cards. Announced, never silent — a model dropping
+        # out of rotation changes what the corpus gets carded by.
+        try:
+            _c = fdb.connect(db_path)
+            try:
+                rotation, _tripped = usable_rotation(_c, rotation)
+            finally:
+                _c.close()
+            if _tripped:
+                from fable import logs as _lg
+                _lg.log_event(
+                    db_path, "carder", "warn",
+                    "circuit breaker: %d model(s) skipped" % len(_tripped),
+                    "%s — no success in %dh with >=%d hard failures; retried "
+                    "automatically once the window clears"
+                    % (", ".join(sorted(_tripped)), BREAKER_WINDOW_HOURS,
+                       BREAKER_MIN_FAILS))
+        except Exception:
+            pass                  # a broken guard must never stop carding
     else:
         rotation = [model]
     rot_i = 0
@@ -1065,6 +1207,28 @@ def run_tag_backfill(db_path: str, limit: int = 0, provider="openrouter",
     stats["candidates"] = len(todo)
     if provider == "openrouter":
         rotation = list(dict.fromkeys(([model] if model else []) + FREE_ROTATION))
+        # CIRCUIT BREAKER — drop any model that has failed every recent attempt.
+        # Without it the rotation retries a dead slug indefinitely, because each
+        # individual failure looks ordinary: nex-agi/nex-n2-pro burned 2,351
+        # attempts for zero cards. Announced, never silent — a model dropping
+        # out of rotation changes what the corpus gets carded by.
+        try:
+            _c = fdb.connect(db_path)
+            try:
+                rotation, _tripped = usable_rotation(_c, rotation)
+            finally:
+                _c.close()
+            if _tripped:
+                from fable import logs as _lg
+                _lg.log_event(
+                    db_path, "carder", "warn",
+                    "circuit breaker: %d model(s) skipped" % len(_tripped),
+                    "%s — no success in %dh with >=%d hard failures; retried "
+                    "automatically once the window clears"
+                    % (", ".join(sorted(_tripped)), BREAKER_WINDOW_HOURS,
+                       BREAKER_MIN_FAILS))
+        except Exception:
+            pass                  # a broken guard must never stop carding
     else:
         rotation = [model]
     rot_i = 0

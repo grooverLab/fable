@@ -132,12 +132,25 @@ class TestRouterSwitched(unittest.TestCase):
         for name in _MOVED:
             self.assertIs(getattr(S, name), getattr(SK, name), name)
 
-    def test_route_table_sizes_unchanged(self):
+    def test_extraction_lost_no_route(self):
+        """The extraction must not DROP a route. Deliberately a subset check,
+        not equality.
+
+        Equality also forbade ever adding an endpoint, which is not what this
+        guards - it fired on 2026-08-10 for `/api/busy`, a genuinely new route
+        that has nothing to do with the skills extraction. Weakening a parity
+        gate to make a change pass is the wrong move, so the question was what
+        the gate actually protects: per this module's own docstring, that an
+        extraction leaves no handler unwired. A LOST route is that failure. A
+        GAINED one is ordinary development, and asserting against it only
+        trains people to edit the test."""
         ref = _reference_serve()
         if ref is None:
             self.skipTest("could not load the pre-extraction serve.py")
-        self.assertEqual(set(ref.ROUTES), set(S.ROUTES))
-        self.assertEqual(set(ref.POST_ROUTES), set(S.POST_ROUTES))
+        self.assertEqual(set(ref.ROUTES) - set(S.ROUTES), set(),
+                         "extraction dropped a GET route")
+        self.assertEqual(set(ref.POST_ROUTES) - set(S.POST_ROUTES), set(),
+                         "extraction dropped a POST route")
 
 
 class _Sandbox(unittest.TestCase):

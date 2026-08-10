@@ -21,20 +21,247 @@
 (function (root) {
   var Fable = (root.Fable = root.Fable || {});
 
+  /* ── WAIT + DEAD-SERVER SURFACE ───────────────────────────────────────
+     Two states the dashboard used to render identically to a hang:
+
+     1. A request is WAITING ON THE SQLITE WRITE LOCK. Measured 2026-08-10: a
+        deep prune whose own work was 8.2s took minutes behind a terms rebuild,
+        and the toast only fires on promise settle - so the same prune got
+        clicked twice, 37 seconds apart, because the first looked dead. The
+        holder announces itself (db.announce_write) and /api/busy reports it,
+        which works because WAL keeps readers alive during a write.
+
+     2. THE SERVER IS GONE (stopped from the terminal, or the kill switch).
+        Every panel then sat on stale data with buttons that silently did
+        nothing. A full-screen overlay is the honest state: nothing works.
+
+     Both live here rather than in the DC because get/post are the one
+     chokepoint every call already passes through - no per-view wiring, and no
+     view can forget to opt in. Plain DOM, no component state, so a dead server
+     cannot stop the overlay from rendering. */
+  var _inflight = 0, _waitTimer = null, _busyTimer = null, _dead = false;
+
+  function _node(id, css) {
+    var n = document.getElementById(id);
+    if (!n) {
+      n = document.createElement('div');
+      n.id = id;
+      n.setAttribute('style', css);
+      document.body.appendChild(n);
+    }
+    return n;
+  }
+
+  function _waitShow(text) {
+    _node('fable-wait',
+      'position:fixed;left:50%;bottom:26px;transform:translateX(-50%);z-index:9998;' +
+      'background:#1b1a18;color:#e9e4da;border:1px solid #3a352d;border-radius:10px;' +
+      'padding:10px 16px;font:12px ui-monospace,SFMono-Regular,Menlo,monospace;' +
+      'box-shadow:0 10px 30px rgba(0,0,0,.45);letter-spacing:.01em'
+    ).textContent = text;
+  }
+
+  function _waitHide() {
+    var n = document.getElementById('fable-wait');
+    if (n) n.remove();
+    if (_busyTimer) { clearInterval(_busyTimer); _busyTimer = null; }
+  }
+
+  function _busyPoll() {
+    /* raw fetch: this must NOT count as in-flight or it would keep itself
+       alive forever. */
+    fetch('/api/busy').then(function (r) { return r.json(); }).then(function (d) {
+      if (!document.getElementById('fable-wait')) return;
+      _waitShow(d && d.busy
+        ? '⏳ waiting — ' + d.note + '. Your request is queued, not stuck.'
+        : '⏳ working…');
+      /* DELIBERATELY silent: this only ENRICHES a banner that is already
+         showing. If /api/busy is unreachable (or predates this build) the
+         banner keeps its generic "working…" text — no state is lost and
+         nothing the user relies on is hidden. Polls on an interval, so
+         reporting each miss would flood the feed for zero information. */
+    }).catch(function () { });
+  }
+
+  function _enter() {
+    _inflight++;
+    if (_waitTimer || _dead) return;
+    _waitTimer = setTimeout(function () {
+      if (_inflight > 0) { _waitShow('⏳ working…'); _busyPoll(); _busyTimer = setInterval(_busyPoll, 2000); }
+    }, 1200);                       // under this, a spinner is just noise
+  }
+
+  function _exit() {
+    _inflight = Math.max(0, _inflight - 1);
+    if (_inflight === 0) {
+      if (_waitTimer) { clearTimeout(_waitTimer); _waitTimer = null; }
+      _waitHide();
+    }
+  }
+
+  function _showDead() {
+    if (_dead) return;
+    _dead = true;
+    _waitHide();
+    _node('fable-dead',
+      'position:fixed;inset:0;z-index:9999;background:rgba(12,11,10,.97);' +
+      'display:flex;align-items:center;justify-content:center;text-align:center;' +
+      'color:#e9e4da;font:14px ui-monospace,SFMono-Regular,Menlo,monospace;padding:40px'
+    ).innerHTML =
+      '<div style="max-width:520px">' +
+      '<div style="font-size:44px;line-height:1;margin-bottom:18px">●</div>' +
+      '<div style="font-size:22px;letter-spacing:.02em;margin-bottom:14px">fable is shut down</div>' +
+      '<div style="color:#9a9186;line-height:1.7;margin-bottom:22px">Nothing on this page is live. ' +
+      'Every panel you can see behind this is the last state before the server stopped.</div>' +
+      '<div style="color:#9a9186;line-height:1.7">Start it again from a terminal:</div>' +
+      '<div style="margin-top:10px;padding:12px 16px;background:#1b1a18;border:1px solid #3a352d;' +
+      'border-radius:8px;display:inline-block;color:#e9e4da">fable serve</div>' +
+      '<div style="color:#6f675d;margin-top:20px;font-size:11.5px">This page cannot restart it: ' +
+      'the page is served BY that process. A desktop shell could.</div>' +
+      '</div>';
+  }
+
+  /* A dead SERVER is a fetch rejection (TypeError). An HTTP 500 RESOLVES, so
+     an application error can never be mistaken for a stopped process. */
+  function _guard(p) {
+    return p.catch(function (e) {
+      if (e instanceof TypeError) _showDead();
+      throw e;
+    });
+  }
+
   function get(path, params) {
     var u = new URL(path, location.origin);
     if (params) Object.entries(params).forEach(function (kv) {
       if (kv[1] != null && kv[1] !== '') u.searchParams.set(kv[0], kv[1]);
     });
-    return fetch(u).then(function (r) { if (!r.ok) throw 0; return r.json(); });
+    _enter();
+    return _guard(fetch(u).then(function (r) { if (!r.ok) throw 0; return r.json(); }))
+      .finally(function () { _exit(); });
   }
 
   function post(path, body) {
-    return fetch(path, {
+    _enter();
+    return _guard(fetch(path, {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body || {})
-    }).then(function (r) { return r.json(); }).catch(function () { return {}; });
+    }).then(function (r) { return r.json(); }))
+      .catch(function () { return {}; })
+      .finally(function () { _exit(); });
   }
+
+  Fable.showStopped = _showDead;      // the kill switch calls this directly,
+                                      // rather than waiting for a failed poll
+
+  /* A loader that fails must SAY SO. Every one of these used to end in a bare
+     .catch(function () { }) — so a failed fetch left the view holding whatever
+     it had, which for several views is build()'s demo seed, with nothing logged
+     anywhere. That is the exact failure /api/notifications exists to end:
+     "every subsystem this week failed SILENTLY and stayed failed".
+     Use as .catch(_lost('/api/rules')). Goes to /api/log -> log_events ->
+     /api/notifications -> the bell, the same channel the backend reports on. */
+  function _lost(what) {
+    return function (e) {
+      if (Fable.log) Fable.log('error', 'ui-load',
+        what + ' failed to load — the panel is showing stale or seed data: ' +
+        (e && e.message || e));
+    };
+  }
+  Fable._lost = _lost;
+
+  /* ── CARDER-DOWN MODAL ────────────────────────────────────────────────
+     Shown ONLY when carding cannot continue without a human choice, i.e.
+     /api/cards/suggestions reports blocked (no live free model left). NOT for
+     a 429, NOT for one retired slug - the rotation exists for those, and ling
+     going paid on 2026-08-06 was handled by fallthrough with nobody needing to
+     know. A modal that fires on recoverable faults is dismissed reflexively
+     within a day, which is the failure every nudge in hook.py guards against.
+
+     Dedup: one showing per distinct CAUSE per browser session. Dismissing does
+     not hide a DIFFERENT cause later. */
+  function _sugRow(s) {
+    var e = s.evidence, badge, ev;
+    if (s.tier === 'pinned') badge = 'PINNED';
+    else if (s.tested) badge = (e && e.verdict === 'pass') ? 'MEASURED' : 'FAILED A TRIAL';
+    else badge = 'UNTESTED';
+    /* evidence, never adjectives - and an untested model says so rather than
+       sitting silently beside a proven one. */
+    ev = e ? (e.cards + ' cards · ' + e.grounded + '% grounded · ' +
+              e.survives + '% survives · ' + e.chars + ' chars · ' + e.secs + 's' +
+              (e.params ? ' · ' + e.params : ''))
+           : 'never trialled on your threads — running it is a guess';
+    return '<div style="display:flex;align-items:flex-start;gap:14px;padding:13px 0;' +
+      'border-top:1px solid #2b2721">' +
+      '<div style="flex:1;min-width:0">' +
+      '<div style="color:#e9e4da">' + s.model.replace(':free', '') +
+      ' <span style="color:#6f675d;font-size:10.5px;letter-spacing:.06em">' + badge + '</span></div>' +
+      '<div style="color:#9a9186;font-size:11.5px;margin-top:4px">' + ev + '</div>' +
+      '</div>' +
+      '<button data-pin="' + s.model + '" style="flex:none;background:#2a2620;color:#e9e4da;' +
+      'border:1px solid #3a352d;border-radius:7px;padding:7px 12px;cursor:pointer;' +
+      'font:11.5px ui-monospace,monospace">use this</button></div>';
+  }
+
+  function _carderModal(d) {
+    var n = _node('fable-carder',
+      'position:fixed;inset:0;z-index:9997;background:rgba(12,11,10,.94);' +
+      'display:flex;align-items:center;justify-content:center;padding:36px;' +
+      'color:#e9e4da;font:13px ui-monospace,SFMono-Regular,Menlo,monospace');
+    n.innerHTML =
+      '<div style="max-width:660px;width:100%;background:#161514;border:1px solid #3a352d;' +
+      'border-radius:12px;padding:26px 28px;max-height:82vh;overflow:auto">' +
+      '<div style="font-size:19px;margin-bottom:8px">Carding has stopped</div>' +
+      '<div style="color:#9a9186;line-height:1.7;margin-bottom:6px">' + d.cause +
+      '. Every model in the rotation is gone from the free tier, so new threads ' +
+      'are being indexed but not carded. Recall still works on what is already there.</div>' +
+      '<div style="color:#6f675d;font-size:11.5px;margin:16px 0 2px;letter-spacing:.06em">' +
+      'SUGGESTIONS, RANKED BY MEASUREMENT</div>' +
+      d.suggestions.map(_sugRow).join('') +
+      '<div style="display:flex;gap:10px;margin-top:20px">' +
+      '<button data-dismiss="1" style="background:transparent;color:#9a9186;' +
+      'border:1px solid #3a352d;border-radius:7px;padding:8px 14px;cursor:pointer;' +
+      'font:11.5px ui-monospace,monospace">dismiss</button></div></div>';
+    n.querySelectorAll('[data-pin]').forEach(function (b) {
+      b.onclick = function () {
+        post('/api/settings', { carder_model_pin: b.getAttribute('data-pin') })
+          .then(function (r) {
+            if (r && r.error) { alert(r.error); return; }
+            n.remove();
+          });
+      };
+    });
+    n.querySelector('[data-dismiss]').onclick = function () {
+      try { sessionStorage.setItem('fable-carder-seen', d.cause); } catch (e) { }
+      n.remove();
+    };
+  }
+
+  function _carderCheck() {
+    if (_dead) return;
+    get('/api/cards/suggestions').then(function (d) {
+      if (!d || !d.blocked || !d.suggestions || !d.suggestions.length) return;
+      var seen = null;
+      try { seen = sessionStorage.getItem('fable-carder-seen'); } catch (e) { }
+      if (seen === d.cause) return;         // same cause, already answered
+      if (document.getElementById('fable-carder')) return;
+      _carderModal(d);
+    }).catch(function (e) {
+      /* NOT swallowed. This check is the only thing that tells you carding has
+         stopped; if IT fails quietly, a dead carder looks exactly like a
+         healthy one — the precise failure /api/notifications was built to end.
+         A dead server is already covered by the overlay, so only report the
+         other cases. */
+      if (!_dead && Fable.log) Fable.log('error', 'ui-carder',
+        'carder health check failed — a stopped carder will not raise its ' +
+        'modal until this recovers: ' + (e && e.message || e));
+    });
+  }
+
+  Fable.carderCheck = _carderCheck;
+  if (typeof window !== 'undefined' && window.document) {
+    setTimeout(_carderCheck, 8000);        // after the dashboard has settled
+    setInterval(_carderCheck, 300000);     // and every 5 min; the catalogue is
+  }                                        // cached server-side, so this is cheap
 
   /* ── READ: hydrate the component from every GET endpoint ──
      `c` is the DC logic instance. Each mapper overrides demo data in place.
@@ -117,7 +344,28 @@
         c._winReady = true; c.forceUpdate();
       };
       if (!sess.length) { settle([]); return; }
-      return Promise.all(sess.map(winRow)).then(function (wins) {
+      // Per-session catch, NOT one Promise.all that all-or-nothings. A single
+      // unreadable session used to reject the whole batch; the outer .catch
+      // then swallowed it and settle() never ran, so _winReady stayed false -
+      // the window panel sat on its loading state and the Prune and Editor
+      // pickers kept showing build()'s three INVENTED sessions, which the
+      // comment above says must never be visible.
+      //
+      // Degrading to a missing row is right; degrading SILENTLY is not. Each
+      // failure is named into the real log feed (/api/log -> log_events ->
+      // /api/notifications -> the bell), because a row that vanishes with
+      // nobody told is the same class of bug as the one being fixed here.
+      var lost = [];
+      return Promise.all(sess.map(function (s) {
+        return Promise.resolve().then(function () { return winRow(s); })
+          .catch(function (e) {
+            lost.push((s && (s.session_id || s.id) || '?'));
+            return null;
+          });
+      })).then(function (wins) {
+        if (lost.length && Fable.log) Fable.log('error', 'ui-window',
+          lost.length + ' session(s) failed to load their composition: ' +
+          lost.join(', ') + ' — the picker is showing the rest');
         wins = wins.filter(Boolean);
         // Carry over any session the user found by searching and loaded on demand:
         // this runs again every 20s on Overview and would otherwise drop it out from
@@ -126,7 +374,17 @@
         (c.winSessions || []).forEach(function (w) { if (w && w._lazy && w.id && !have[w.id]) wins.push(w); });
         settle(wins);
       });
-    }).catch(function () { });
+    }).catch(function (e) {
+      /* Pre-existing bare `.catch(function () {})`. It is what made the
+         all-or-nothing fan-out above invisible for as long as it existed: the
+         batch rejected, this ate it, settle() never ran, and the pickers sat on
+         invented sessions with nothing logged anywhere. Report it, and publish
+         an EMPTY list rather than leaving the demo seed standing - an empty
+         picker is honest, three fabricated sessions are not. */
+      if (Fable.log) Fable.log('error', 'ui-window',
+        'the window/session load failed: ' + (e && e.message || e));
+      settle([]);
+    });
   }
   // Prune search — load ONE searched-for session's composition on demand and select
   // it. The detailed list is the 6 most-recent substantial sessions because each one
@@ -209,7 +467,7 @@
     return get('/api/rules').then(function (d) {
       var arr = Array.isArray(d) ? d : (d && (d.rules || d.all)) || [];
       if (arr.length) { c.rules = arr.map(mapRule); if (c.forceUpdate) c.forceUpdate(); }
-    }).catch(function () { });
+    }).catch(_lost('/api/rules'));
   }
   // Prune — the SELECTED session's REAL per-category savings + live-cooldown status,
   // exactly the original dashboard's /api/prune/analyze chain. Memoized per session;
@@ -386,7 +644,7 @@
         });
       }
       if (c.forceUpdate) c.forceUpdate();
-    }).catch(function () { });
+    }).catch(_lost('/api/logs'));
   }
   function pollLogs(c) {
     var since = c._logEpoch || 0;
@@ -400,6 +658,13 @@
       c._logEpoch = fresh[0].epoch;
       c._logNew = fresh.length;
       if (c.forceUpdate) c.forceUpdate();
+      /* DELIBERATELY silent, unlike every LOADER (which now reports via _lost).
+         This is a `since`-keyed TAIL on an interval: a failed tick loses
+         nothing - the next one re-requests from the same epoch - and it
+         self-heals. Reporting would post an error INTO the very feed this
+         reads, once per tick for as long as the fault lasts, burying the real
+         entries under noise. That is the "checker that cries wolf" failure.
+         Silence here is a decision with a reason, not an oversight. */
     }).catch(function () { });
   }
   // Graph — REAL /api/graph v3 (typed nodes + real edges) into the DC constellation
@@ -446,7 +711,7 @@
       if (c.forceUpdate) c._graphReady = true;      // real graph landed; before this the
       // view would render build()'s fabricated constellation
       c.forceUpdate();
-    }).catch(function () { });
+    }).catch(_lost('/api/graph'));
   }
   // cluster drill-down: fetch one project's tasks in a [lo,hi) day-window when a
   // volume circle is clicked, so the full ~12k ledger never ships (capped server-side).
@@ -455,7 +720,7 @@
     return get('/api/tasks', { project: proj, lo: lo, hi: hi }).then(function (d) {
       c._taskCluster = (d && d.tasks ? d.tasks : []).map(mapTask);
       if (c.forceUpdate) c.forceUpdate();
-    }).catch(function () { });
+    }).catch(_lost('/api/tasks (cluster)'));
   }
   // Time-travel diff: fetch the collapsed line-diff for one version pair on demand
   // (the page no longer ships per-version content). Memoized per (path,a,b) so the
@@ -558,7 +823,7 @@
     return get('/api/cards', { limit: 20 }).then(function (d) {
       var a = Array.isArray(d) ? d : (d.cards || []);
       if (a.length) { c.recent = a.map(mapCard); c.forceUpdate(); }
-    }).catch(function () { });
+    }).catch(_lost('/api/cards (recent)'));
   }
 
   function hydrate(c) {
@@ -899,7 +1164,20 @@
          across projects so the selector scrolls between them; budget = the largest
          so they're comparable; per-message segments derived here for winSeg(). */
       loadWindow(c),
-    ]).then(function () {
+    ]).catch(function (e) {
+      /* Promise.all REJECTS on the first member that does, and the drain below
+         lived only in .then - so ONE failing core fetch silently stranded every
+         deferred endpoint. That is why "Remembered facts" could sit on
+         "reading remembered facts from /api/facts…" forever with 71 healthy
+         rows in the table: /api/facts is not in CORE, so it only loads when the
+         queue drains. loadFileList/loadRecent/loadWindow are the unguarded
+         members, and loadRecent pulled /api/cards, which returned 19.5 MB until
+         it was capped.
+         Swallow here so the drain ALWAYS runs; each member already reports its
+         own failure, so nothing is hidden by this. */
+      if (Fable._dbg && Fable._dbg()) console.warn('[fable] core hydrate had a failure', e);
+      logEvent('error', 'ui-hydrate', 'core hydrate rejected — deferred still drained');
+    }).then(function () {
       // core is in and the page is interactive; now pull the rest.
       var _n = Fable._drainDeferred();
       if (Fable._dbg && Fable._dbg()) console.log('%c[fable] core ready, draining ' + _n + ' deferred', 'color:#8a7f6d');
@@ -919,7 +1197,7 @@
       var a = Array.isArray(d) ? d : (d.cards || []);
       c._tagCards = a.map(mapCard);
       if (c.forceUpdate) c.forceUpdate();
-    }).catch(function () { });
+    }).catch(_lost('/api/cards (tag)'));
   }
 
   Fable.api = { get: get, post: post, hydrate: hydrate, loadWindow: loadWindow, loadWindowSession: loadWindowSession, loadRecent: loadRecent, loadTagCards: loadTagCards, loadTaskCluster: loadTaskCluster, loadFtDiff: loadFtDiff, loadFileVersions: loadFileVersions, loadCurate: loadCurate, loadRules: loadRules, loadPruneAnalyze: loadPruneAnalyze, loadPrunePlan: loadPrunePlan, planSurgery: planSurgery, loadReceipts: loadReceipts, loadLogs: loadLogs, pollLogs: pollLogs, loadGraph: loadGraph, loadVault: loadVault, loadVaultComposition: loadVaultComposition, loadFreeModels: loadFreeModels };

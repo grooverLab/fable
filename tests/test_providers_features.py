@@ -70,10 +70,20 @@ class TestClaudeCliProvider(unittest.TestCase):
                     " \"topics\": [], \"decisions\": [], \"files\": [],"
                     " \"outcome\": \"ok\", \"summary\": \"s\"}'\n")
         os.chmod(self.fake, os.stat(self.fake).st_mode | stat.S_IEXEC)
+        self._env_saved = dict(os.environ)
         os.environ["FABLE_CLAUDE_SCRATCH"] = os.path.join(self.dir, "scratch")
+        # claude-cli spends SUBSCRIPTION quota, so providers.complete refuses it
+        # without per-model approval. These tests are about the CLI transport
+        # and the anti-inception scratch dir, so approve it here - otherwise
+        # both tests below pass for the wrong reason, never reaching the code
+        # they name. The refusal itself is asserted in TestSpendGuard.
+        os.environ["FABLE_HOME"] = self.dir
+        with open(os.path.join(self.dir, "config.json"), "w") as f:
+            json.dump({"paid_models_approved": ["claude-cli:haiku"]}, f)
 
     def tearDown(self):
-        os.environ.pop("FABLE_CLAUDE_SCRATCH", None)
+        os.environ.clear()
+        os.environ.update(self._env_saved)
         shutil.rmtree(self.dir)
 
     def test_runs_in_scratch_config_dir(self):
@@ -84,9 +94,56 @@ class TestClaudeCliProvider(unittest.TestCase):
         self.assertTrue(os.path.isdir(os.environ["FABLE_CLAUDE_SCRATCH"]))
 
     def test_missing_binary(self):
-        with self.assertRaises(ProviderError):
+        with self.assertRaises(ProviderError) as cm:
             complete("x", provider="claude-cli",
                      claude_bin="/no/such/claude")
+        # for the RIGHT reason: the binary is missing, not the approval
+        self.assertIn("claude CLI not found", str(cm.exception))
+
+
+class TestSpendGuard(unittest.TestCase):
+    """providers.complete is the only chokepoint every provider passes through,
+    and until 2026-08-10 it had no spend check at all: the no-paid guard lived
+    inside openrouter.chat, so `--provider anthropic` billed the API and
+    `--provider claude-cli` burned subscription quota with no approval, no
+    prompt and no record. One guarded door out of three is not a guard."""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self._env_saved = dict(os.environ)
+        os.environ["FABLE_HOME"] = self.dir
+
+    def tearDown(self):
+        os.environ.clear()
+        os.environ.update(self._env_saved)
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def test_anthropic_refused_without_approval(self):
+        with self.assertRaises(ProviderError) as cm:
+            complete("x", provider="anthropic", model="haiku")
+        self.assertIn("Settings", str(cm.exception))
+
+    def test_claude_cli_refused_without_approval(self):
+        with self.assertRaises(ProviderError) as cm:
+            complete("x", provider="claude-cli", model="haiku")
+        self.assertIn("subscription", str(cm.exception))
+
+    def test_ollama_is_never_gated(self):
+        """Local inference costs nothing, so it must not need approval - the
+        guard has to distinguish spending from merely calling out."""
+        with self.assertRaises(ProviderError) as cm:
+            complete("x", provider="ollama", base_url="http://127.0.0.1:1",
+                     retries=0)
+        self.assertNotIn("Settings", str(cm.exception))
+
+    def test_approval_is_per_provider_not_per_model_name(self):
+        """The same model costs differently down each route: approving haiku on
+        a subscription must not approve haiku on the metered API."""
+        with open(os.path.join(self.dir, "config.json"), "w") as f:
+            json.dump({"paid_models_approved": ["claude-cli:haiku"]}, f)
+        from fable.providers import approved
+        self.assertTrue(approved("claude-cli", "haiku"))
+        self.assertFalse(approved("anthropic", "haiku"))
 
 
 class TestInceptionGuardDiscover(unittest.TestCase):

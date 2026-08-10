@@ -31,11 +31,58 @@ ANTHROPIC_MODELS = {
 }
 
 
+# What each provider COSTS. openrouter polices itself per-slug (its free tier
+# is real and churns), so it is judged inside openrouter.chat. The other two
+# spend on every call, and until this existed nothing stopped them: the no-paid
+# guard lived only in openrouter.chat, so `--provider anthropic` billed the API
+# and `--provider claude-cli` burned subscription quota with no approval, no
+# prompt and no record. One guarded door out of three is not a guard.
+_SPENDS = {
+    "anthropic": "billable Anthropic API credits",
+    "claude-cli": "your Claude subscription quota",
+}
+
+
+def spend_key(provider: str, model) -> str:
+    """Approval identity. Namespaced by PROVIDER because the same model costs
+    differently down each route - approving haiku on a subscription is not
+    approving haiku on the metered API."""
+    return "%s:%s" % (provider, model or "haiku")
+
+
+def spend_blocked(provider: str, model=None):
+    """Why `provider` cannot be used yet, or None if it can.
+
+    Public so a CALLER can pre-flight before committing to work. complete()
+    raises at the moment of the call, which is too late for anything queued:
+    post_cards_run hands the job to a worker thread and returns
+    {"queued": True}, so an unapproved provider produced a backfill the UI
+    reported as STARTED and that could never make a single card."""
+    if provider in _SPENDS and not approved(provider, model):
+        return ("%s spends %s, and %s is not approved yet — approve it in "
+                "Settings → Models before running a backfill on it."
+                % (provider, _SPENDS[provider],
+                   spend_key(provider, model)))
+    return None
+
+
+def approved(provider: str, model) -> bool:
+    from fable.openrouter import approved_paid_models
+    return spend_key(provider, model) in approved_paid_models()
+
+
 def complete(prompt: str, provider: str = "openrouter", model=None,
              **kw) -> str:
     # hot-reload .env over the live env on EVERY call, so a key/model changed
     # in the dashboard or .env takes effect for ALL providers with no restart
     load_env(override=True)
+    if provider in _SPENDS and not approved(provider, model):
+        raise ProviderError(
+            "refusing to call %s/%s: it spends %s, and fable never starts "
+            "spending on its own. Approve this exact provider+model in "
+            "Settings -> Models (it appears there as %r)."
+            % (provider, model or "haiku", _SPENDS[provider],
+               spend_key(provider, model)))
     if provider == "openrouter":
         return openrouter_chat([{"role": "user", "content": prompt}],
                                model=model, **kw)

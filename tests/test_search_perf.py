@@ -289,16 +289,38 @@ class TestNotificationCentre(unittest.TestCase):
 
 
 class TestCarderModelRotation(unittest.TestCase):
-    """The rotation is ordered by MEASURED instruction-following on the real
-    card prompt, not by parameter count. Bake-off 2026-07-29 over five real
-    threads: the two BIGGEST free models (nemotron-3-super-120b,
-    nemotron-3-ultra-550b) returned no JSON on every attempt, while a 9B model
-    scored 5/5. Size is not a proxy for obeying an output format."""
+    """The rotation is ordered by MEASURED performance on the real card prompt,
+    not by parameter count.
 
-    def test_the_rotation_leads_with_a_model_that_passed(self):
+    The 2026-07-29 bake-off concluded the two biggest free models could not obey
+    an output format, because both returned no JSON on every attempt. Re-measured
+    2026-08-10 with reasoning DISABLED, nemotron-3-super-120b scored 4/4 on the
+    same prompts. They were never ignoring the schema - they were spending the
+    whole budget thinking and never reaching it. Size is still not a proxy for
+    instruction-following, but a bake-off that leaves a reasoning model's
+    defaults in place is measuring the defaults, not the model."""
+
+    def test_the_rotation_leads_with_the_best_measured_model(self):
         from fable.cards import FREE_ROTATION
-        self.assertEqual(FREE_ROTATION[0], "inclusionai/ling-3.0-flash:free")
+        self.assertEqual(FREE_ROTATION[0],
+                         "nvidia/nemotron-3-super-120b-a12b:free")
         self.assertEqual(FREE_ROTATION[1], "nvidia/nemotron-nano-9b-v2:free")
+
+    def test_reasoning_models_carry_the_params_that_make_them_work(self):
+        """Promoting one of these WITHOUT its params silently reverts it to the
+        0/9-fields behaviour that got it written off the first time."""
+        from fable.cards import FREE_ROTATION, MODEL_PARAMS
+        for m in ("nvidia/nemotron-3-super-120b-a12b:free",
+                  "nvidia/nemotron-3-ultra-550b-a55b:free"):
+            self.assertIn(m, FREE_ROTATION)
+            self.assertEqual(MODEL_PARAMS[m], {"reasoning": {"enabled": False}})
+
+    def test_a_slug_that_left_the_free_tier_is_not_in_the_rotation(self):
+        """ling-3.0-flash led this list until OpenRouter priced it around
+        2026-08-06. A rotation entry that is no longer free is a rotation entry
+        the guard refuses on every call."""
+        from fable.cards import FREE_ROTATION
+        self.assertNotIn("inclusionai/ling-3.0-flash:free", FREE_ROTATION)
 
     def test_the_previously_failing_model_is_demoted_not_deleted(self):
         """It still works on 3 of 5 threads, so it earns a last-resort slot."""
@@ -308,16 +330,25 @@ class TestCarderModelRotation(unittest.TestCase):
 
     def test_every_rotation_entry_is_free(self):
         """fable never spends money on its own - the whole rotation must stay
-        inside the no-paid-spend guard."""
+        inside the no-paid-spend guard. Priced against the live catalogue, so
+        this test is what catches the NEXT slug to leave the free tier."""
         from fable.cards import FREE_ROTATION
-        from fable.openrouter import is_free_model
+        from fable.openrouter import free_model_ids, is_free_model
+        if not free_model_ids():
+            self.skipTest("OpenRouter catalogue unreachable - prices unknown")
         for m in FREE_ROTATION:
             self.assertTrue(is_free_model(m), m)
 
-    def test_the_default_matches_the_rotation_head(self):
-        from fable.cards import FREE_ROTATION
+    def test_the_default_is_a_rotation_member_that_needs_no_params(self):
+        """DEFAULT_MODEL is what a caller gets when it names no model, so it
+        must work with nothing configured. It is deliberately NOT the rotation
+        head any more: the head is the best carder and needs reasoning disabled,
+        and a default that silently requires a parameter is a default that
+        breaks for whoever forgets it."""
+        from fable.cards import FREE_ROTATION, MODEL_PARAMS
         from fable.openrouter import DEFAULT_MODEL
-        self.assertEqual(DEFAULT_MODEL, FREE_ROTATION[0])
+        self.assertIn(DEFAULT_MODEL, FREE_ROTATION)
+        self.assertNotIn(DEFAULT_MODEL, MODEL_PARAMS)
 
     def test_the_repair_retry_shrinks_the_prompt(self):
         """It used to append the scolding to the SAME prompt, making the retry

@@ -292,6 +292,23 @@ def validate(messages):
 
 # ── evict gate ───────────────────────────────────────────
 
+def _index_is_behind(db_path, live_path):
+    """Has the live file grown since the index last saw it? Cheap size compare.
+    Unknown (no row, no db, any error) counts as behind, so the expensive-but-
+    correct path is the default and only a POSITIVE match skips work."""
+    try:
+        from fable import db as fdb
+        conn = fdb.connect(db_path)
+        try:
+            row = conn.execute("SELECT size FROM files WHERE path = ?",
+                               (str(live_path),)).fetchone()
+        finally:
+            conn.close()
+        return (not row) or row[0] != os.path.getsize(live_path)
+    except Exception:
+        return True
+
+
 def check_evict_gate(input_path, db_path, force=False):
     """Every record about to be evicted must be recoverable from an
     IMMUTABLE indexed file. 'Indexed in the live file' is worthless — the
@@ -306,17 +323,30 @@ def check_evict_gate(input_path, db_path, force=False):
     from fable import db as fdb
     conn = fdb.connect(db_path)
     try:
-        violations = []
-        for rec in iter_records(str(input_path)):
-            uuid = rec.obj.get("uuid")
-            if not uuid:
-                continue
-            row = conn.execute(
-                "SELECT 1 FROM copies c JOIN files f ON f.id = c.file_id "
-                "WHERE c.uuid = ? AND f.immutable = 1 AND c.length >= ? "
-                "LIMIT 1", (uuid, rec.length)).fetchone()
-            if row is None:
-                violations.append(uuid)
+        # ONE set query, not one SELECT per record. This was an N+1: a 41,380
+        # record transcript issued 41,380 round-trips, all of it inside the
+        # prune's own hold on the connection. TEMP tables live in the per-
+        # connection temp db, so staging here costs the MAIN write lock nothing.
+        #
+        # MAX on conflict, not REPLACE: the same uuid can appear twice at
+        # different lengths, and the gate must keep the STRICTEST requirement.
+        # Taking the last one seen would let a short duplicate vouch for a long
+        # record that has no full-fidelity copy - the exact thing the gate is
+        # here to refuse.
+        need = [(r.obj.get("uuid"), r.length)
+                for r in iter_records(str(input_path)) if r.obj.get("uuid")]
+        conn.execute("CREATE TEMP TABLE IF NOT EXISTS _evict("
+                     "uuid TEXT PRIMARY KEY, length INTEGER)")
+        conn.execute("DELETE FROM _evict")
+        conn.executemany(
+            "INSERT INTO _evict(uuid, length) VALUES(?,?) "
+            "ON CONFLICT(uuid) DO UPDATE SET length = MAX(length, excluded.length)",
+            need)
+        violations = [r[0] for r in conn.execute(
+            "SELECT e.uuid FROM _evict e WHERE NOT EXISTS ("
+            "  SELECT 1 FROM copies c JOIN files f ON f.id = c.file_id "
+            "  WHERE c.uuid = e.uuid AND f.immutable = 1 "
+            "    AND c.length >= e.length)")]
     finally:
         conn.close()
     if violations:
@@ -493,8 +523,16 @@ def prune_file(input_path, mode, backup_dir=None, output=None, replace=False,
             #    Stop hook may not have synced yet) so parity can be complete.
             #    session_id is derived from the records (matches serve's
             #    post-prune reindex); for a real session stem == sessionId.
-            index_vault(db_path, [], live_file=str(input_path),
-                        extract_fn=fts_extract_fn, rebuild=False)
+            #
+            #    ONLY when the file actually grew since it was indexed. This
+            #    pass measured 3.5s of held write lock on a 41k-record
+            #    transcript, and it is pure waste when the Stop hook already
+            #    synced the tail - which is the normal case. Same size check
+            #    api_curate_timeline uses. A prune that holds the lock longer
+            #    than it must is what starves everything else.
+            if _index_is_behind(db_path, str(input_path)):
+                index_vault(db_path, [], live_file=str(input_path),
+                            extract_fn=fts_extract_fn, rebuild=False)
             # 2. append everything new to the immutable fat — the backup itself
             fat_synced = _fat.sync_session(db_path, sid)
         # 3. parity gate — refuse to slim unless every evicted record already

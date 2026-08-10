@@ -975,7 +975,12 @@ input,button,textarea,select{font-family:inherit}
 
     <!-- ══ SETTINGS ══ -->
     <sc-if value="{{ vSettings }}" hint-placeholder-val="{{ true }}">
-      <div style="padding:34px 44px 60px;max-width:680px" onMouseLeave="{{ tagTipClear }}">
+      <!-- Settings was capped at 680px, the NARROWEST view in the dashboard
+           (every other one runs 920-1100), so on a wide screen it left most of
+           the window empty. Widened to match, and the section body below is a
+           responsive auto-fit grid: two columns when there is room, one when
+           there is not, with no breakpoint to maintain. -->
+      <div style="padding:34px 44px 60px;max-width:1180px" onMouseLeave="{{ tagTipClear }}">
         <div class="kick">Colophon</div>
         <div class="serif" style="font-size:52px;line-height:.95;margin:4px 0 26px">Settings.</div>
 
@@ -1294,7 +1299,8 @@ input,button,textarea,select{font-family:inherit}
           <div style="display:flex;flex-direction:column;gap:18px">
             <div class="flcard" style="border:1px solid var(--fc-border-soft);border-radius:10px;padding:18px 20px">
               <div class="kick" style="margin-bottom:10px">Card-generation health</div>
-              <div style="display:flex;align-items:baseline;gap:10px;margin-bottom:10px"><span class="serif" style="font-size:40px;line-height:1;color:var(--fc-sage)">{{ bfHealth.rate }}%</span><span class="mono" style="font-size:10px;color:var(--fc-faint)">{{ bfHealth.ok }} ok · {{ bfHealth.fail }} failed</span></div>
+              <div style="display:flex;align-items:baseline;gap:10px;margin-bottom:10px"><span class="serif" style="font-size:40px;line-height:1;color:var(--fc-sage)">{{ bfHealth.rate }}%</span><span class="mono" style="font-size:10px;color:var(--fc-faint)">{{ bfHealth.window }} · {{ bfHealth.ok }} ok · {{ bfHealth.fail }} failed</span></div>
+              <div class="mono" style="font-size:9.5px;color:var(--fc-faintest);margin-bottom:8px">{{ bfHealth.lifetime }}</div>
               <div style="display:flex;height:8px;border-radius:4px;overflow:hidden;background:var(--fc-inset)"><sc-for list="{{ bfHealthBar }}" as="b" hint-placeholder-count="2"><div style="width:{{ b.w }};background:{{ b.c }}"></div></sc-for></div>
             </div>
             <div class="flcard" style="border:1px solid var(--fc-border-soft);border-radius:10px;padding:18px 20px">
@@ -3676,6 +3682,11 @@ class Component extends DCLogic {
     // Reading only the pool made the indicator report "carding idle" while the worker
     // was actively carding — the field was returned by /api/backfill and never read.
     const bfLive=!!(bf.running||bf.running_count||(bf.live&&bf.live.active));
+    // bfLive conflates the bulk queue with the live worker; bfLiveOn is the
+    // live worker ALONE, which is what its own control has to switch. bfHasWork
+    // (below) deliberately excludes it — that mismatch is why the view offered
+    // "run backfill" while live carding was busy, with no way to stop it.
+    const bfLiveOn=!!(bf.live&&bf.live.active);
     const bfPaused=!!(bf.jobs&&bf.jobs.some(j=>j.status==='paused'));
     // controls must stay visible whenever there is ANY active/paused/queued work, not
     // only while something is actively running — otherwise the moment running_count
@@ -3693,25 +3704,72 @@ class Component extends DCLogic {
     const bfCurrent=bfRunJob?{ thread:bfRunJob.label||'carding…', proj:bfRunJob.provider||'live', sess:(bfRunJob.done||0)+'/'+(bfRunJob.total||0)+' · '+(bfRunJob.generated||0)+' ok', rate:bfRunJob.rate_limited?'rate-limited':(bfRunJob.failed?bfRunJob.failed+' fail':'on track'), eta:bf.eta_seconds?(Math.round(bf.eta_seconds/60)+'m'):'—' }:null;
     const bfProv=st.bfProv||'openrouter';
     const bfRepoll=()=>setTimeout(()=>{ if(this.hydrate)this.hydrate(); },700);
+    // AWAIT the result before claiming anything. These four used to fire and
+    // toast success on the next line — and post() resolves to {} on a network
+    // failure, so a request that never landed still read "▶ backfill started".
+    // `proof` is the key the handler returns on success, which is the only way
+    // to tell a real 200 from that empty {}. The prune controls in this file
+    // already awaited; backfill was the one that never got the fix.
+    const bfDo=(path,body,proof,okMsg)=>this.apiPost(path,body).then(r=>{
+      if(r&&r.error){ this.toast('⚠ '+r.error); return null; }
+      if(!r||r[proof]===undefined){ this.toast('⚠ no response from the server — nothing started'); return null; }
+      this.toast(okMsg(r)); return r;
+    }).catch(()=>{ this.toast('⚠ the request never completed'); return null; })
+      .then(r=>{ bfRepoll(); return r; });
     const bfCtl=(label,act,color)=>({label,color,go:()=>{
-      if(act==='run'){ this.apiPost('/api/cards/run',{provider:bfProv,model:null}); this.toast('▶ backfill started — '+bfProv); }
-      else if(act==='pause'){ this.apiPost('/api/cards/'+(bfPaused?'resume':'pause'),{}); this.toast(bfPaused?'▶ resuming':'⏸ pausing — queue kept'); }
-      else if(act==='stop'){ this.apiPost('/api/cards/stop',{}); this.toast('■ backfill stopped · queue cleared'); }
-      bfRepoll(); }});
-    const bfControls=bfHasWork?[ bfCtl(bfPaused?'resume':'pause','pause',C.gold), bfCtl('stop','stop',C.ember) ]:[ bfCtl('run backfill','run',C.sage) ];
+      if(act==='run') bfDo('/api/cards/run',{provider:bfProv,model:null},'queued',
+        r=>'▶ backfill queued — '+fmt(r.candidates||0)+' threads via '+bfProv);
+      else if(act==='pause') bfDo('/api/cards/'+(bfPaused?'resume':'pause'),{},
+        bfPaused?'resumed':'paused', ()=>bfPaused?'▶ resumed':'⏸ paused — queue kept');
+      // "stop" only ever governed the BULK queue; live carding is a separate
+      // worker (serve.post_cards_stop says so). The old toast claimed
+      // "backfill stopped" while live carding carried on.
+      else if(act==='stop') bfDo('/api/cards/stop',{},'stopped',
+        ()=>'■ queue cleared'+(bfLive?' — live carding is separate and still on':''));
+      else if(act==='live') bfDo('/api/cards/live',{action:bfLiveOn?'pause':'resume'},'active',
+        r=>r.active?'▶ live carding on':'⏸ live carding paused — bulk queue unaffected');
+    }});
+    // Live carding had NO control anywhere: LIVE_STATE["active"] was set True at
+    // import and never assigned again, so the only way to stop it was killing
+    // the process — while the view showed "run backfill" as though nothing ran.
+    const bfControls=(bfHasWork?[ bfCtl(bfPaused?'resume':'pause','pause',C.gold), bfCtl('stop','stop',C.ember) ]:[ bfCtl('run backfill','run',C.sage) ])
+      .concat([ bfCtl(bfLiveOn?'pause live carding':'resume live carding','live',bfLiveOn?C.gold:C.sage) ]);
     const bfPending=bfJobs.filter(j=>j.status!=='running');
-    const bfQueue=bfPending.map(j=>({ label:j.label||('job '+j.id), prov:j.provider||'', n:(j.total||0), dequeue:()=>{ this.apiPost('/api/cards/job',{id:j.id,action:'cancel'}); this.toast('✕ removed '+(j.label||'job')+' from queue'); bfRepoll(); } }));
+    const bfQueue=bfPending.map(j=>({ label:j.label||('job '+j.id), prov:j.provider||'', n:(j.total||0), dequeue:()=>bfDo('/api/cards/job',{id:j.id,action:'cancel'},'ok',
+      r=>r.ok?('✕ removed '+(j.label||'job')+' from queue'):('⚠ '+(r.reason||'could not remove it'))) }));
     const bfQThreads=bfPending.reduce((s,j)=>s+(j.total||0),0);
     const bfStats=[ {label:'carded',value:fmt(bfCards),color:C.sage},{label:'remaining',value:fmt(Math.max(0,bfThreads-bfCards)),color:C.gold},{label:'queued jobs',value:String(bfPending.length),color:C.ink},{label:'queued threads',value:fmt(bfQThreads),color:C.ink} ];
     const ch=this._cardHealth||{};
     const chAtt=ch.attempts||0, chOk=ch.ok||0, chFail=Math.max(0,chAtt-chOk);
-    const bfHealth={attempts:chAtt,ok:chOk,fail:chFail,rate:chAtt?Math.round(chOk/chAtt*100):0};
+    // ch.attempts/ok are now a WINDOW (default 7d), not a lifetime total. The
+    // lifetime ratio read 13% while the carder ran at 99%, because one retired
+    // slug logged 111,865 failures that can never be diluted away. Both are
+    // shown — but the dial reports the present, and the window is NAMED so the
+    // headline can't be mistaken for all-time.
+    const chWin=ch.window_days||7;
+    const chLifeAtt=ch.lifetime_attempts||0, chLifeOk=ch.lifetime_ok||0;
+    const bfHealth={attempts:chAtt,ok:chOk,fail:chFail,
+      rate:chAtt?Math.round(chOk/chAtt*100):0, window:'last '+chWin+'d',
+      lifetime:chLifeAtt?(Math.round(100*chLifeOk/chLifeAtt)+'% all-time · '+fmt(chLifeAtt)+' attempts'):''};
     const bfHealthBar=[{w:(chAtt?chOk/chAtt*100:0).toFixed(1)+'%',c:C.sage},{w:(chAtt?chFail/chAtt*100:0).toFixed(1)+'%',c:C.ember}];
     const bfRD=bf.recard_done;
     const bfRecard=(bfRD&&bfRD.at)?[{proj:'all projects',n:bfRD.n||0,reason:'re-card complete',at:fmtAgo(bfRD.at)+' ago'}]:[];
     // 'claude-cli' — the exact key providers.PROVIDERS accepts. It used to send 'cli',
     // which post_cards_run rejects outright, so choosing it always failed.
-    const bfProvOpts=[['openrouter','openrouter'],['anthropic','anthropic'],['claude-cli','claude CLI']].map(([k,l])=>({l,sel:bfProv===k,go:()=>this.setState({bfProv:k}),style:`background:${bfProv===k?'var(--fc-ember)':'none'};color:${bfProv===k?'var(--fc-on-accent)':'var(--fc-muted2)'};border:1px solid ${bfProv===k?'var(--fc-ember)':'var(--fc-border)'};border-radius:6px;padding:6px 12px;font-size:11px;cursor:pointer;font-family:'Geist Mono',monospace`}));
+    // anthropic and claude-cli SPEND (real API credits / your subscription
+    // quota) and providers.complete refuses them until the exact provider:model
+    // is approved in Settings. The picker used to offer all three as equals, so
+    // choosing one produced a queued job that could never card — mark them, and
+    // say so on click instead of letting the run fail downstream.
+    const bfSpends=(this._settings||{}).spends_by_default||{};
+    const bfApproved=((this._settings||{}).paid_models_approved)||[];
+    const bfProvOpts=[['openrouter','openrouter'],['anthropic','anthropic'],['claude-cli','claude CLI']].map(([k,l])=>{
+      const gated=!!bfSpends[k], ok=bfApproved.some(a=>String(a).indexOf(k+':')===0);
+      const blocked=gated&&!ok;
+      return {l:l+(blocked?' · needs approval':''),sel:bfProv===k,
+        go:()=>{ this.setState({bfProv:k}); if(blocked) this.toast('⚠ '+k+' spends '+bfSpends[k]+' — approve it in Settings first'); },
+        style:`background:${bfProv===k?'var(--fc-ember)':'none'};color:${bfProv===k?'var(--fc-on-accent)':(blocked?'var(--fc-faint)':'var(--fc-muted2)')};border:1px solid ${bfProv===k?'var(--fc-ember)':'var(--fc-border)'};border-radius:6px;padding:6px 12px;font-size:11px;cursor:pointer;font-family:'Geist Mono',monospace`};
+    });
 
     // ── the compaction wall (hero) ──
     const recentProj=this.threads.slice().sort((a,b)=>a.days-b.days)[0].project;

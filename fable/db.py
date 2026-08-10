@@ -238,7 +238,126 @@ CREATE TABLE IF NOT EXISTS file_touches(
   PRIMARY KEY(uuid, path, tool)
 );
 CREATE INDEX IF NOT EXISTS idx_file_touches_path ON file_touches(path);
+
+-- Measured evidence per carder model, so a model is promoted on numbers rather
+-- than on a hand-annotated comment in FREE_ROTATION. scripts/model_trial.py
+-- writes here; the carder-down modal RANKS its suggestions from it.
+-- The 2026-07-29 bake-off lived in /tmp and was lost, which is exactly why the
+-- 2026-08-10 session had to re-derive all of it from card_attempts telemetry.
+CREATE TABLE IF NOT EXISTS model_trials(
+  model TEXT NOT NULL,
+  ts TEXT NOT NULL,
+  cards_ok INTEGER NOT NULL DEFAULT 0,
+  cards_total INTEGER NOT NULL DEFAULT 0,
+  coverage REAL NOT NULL DEFAULT 0,      -- fields populated, of 9
+  grounded REAL NOT NULL DEFAULT 0,      -- % of asserted files/entities really
+                                         -- present in the thread (hallucination)
+  survives REAL NOT NULL DEFAULT 0,      -- % surviving the structural gate
+  type_violations INTEGER NOT NULL DEFAULT 0,
+  secs REAL NOT NULL DEFAULT 0,
+  summary_chars INTEGER NOT NULL DEFAULT 0,
+  params TEXT,                           -- e.g. reasoning disabled
+  verdict TEXT NOT NULL DEFAULT 'unknown',   -- pass | fail | unknown
+  PRIMARY KEY(model, ts));
+CREATE INDEX IF NOT EXISTS idx_model_trials_model ON model_trials(model);
 """
+
+
+# How long a waiting writer tolerates the current one. MUST exceed the longest
+# legitimate write transaction: index_terms measured 95-107s, so the previous
+# 20s guaranteed failure rather than contention.
+BUSY_TIMEOUT_MS = 150000
+
+# Long writers ANNOUNCE themselves here before taking the lock. A blocked
+# writer cannot report that it is blocked - it is blocked - so the holder has
+# to say who it is first. WAL keeps readers running during a write, so the UI
+# can always read this and tell the user "waiting on X (47s)" instead of
+# showing a frozen button. Best-effort: never raises, never blocks a write.
+_LOCK_KEY = "write_lock_holder"
+
+
+def announce_write(path: str, op: str, detail: str = ""):
+    """Record that `op` is about to take the write lock. Returns a token to
+    pass to release_write(); use the write_announced() context manager instead
+    unless you need manual control."""
+    import json
+    import os
+    import time
+    tok = "%d:%s:%.3f" % (os.getpid(), op, time.time())
+    try:
+        conn = sqlite3.connect(path)
+        conn.execute("PRAGMA busy_timeout=2000")   # short: this is a tiny write
+        conn.execute(
+            "INSERT OR REPLACE INTO meta(key, value) VALUES(?,?)",
+            (_LOCK_KEY, json.dumps({"op": op, "detail": detail,
+                                    "pid": os.getpid(), "started": time.time(),
+                                    "token": tok}, separators=(",", ":"))))
+        conn.commit()
+        conn.close()
+    except Exception:
+        pass
+    return tok
+
+
+def release_write(path: str, token: str):
+    """Clear the announcement, but only if it is still ours - a slower writer
+    that started later owns the row now, and clearing it would blind the UI."""
+    import json
+    try:
+        conn = sqlite3.connect(path)
+        conn.execute("PRAGMA busy_timeout=2000")
+        row = conn.execute("SELECT value FROM meta WHERE key=?",
+                           (_LOCK_KEY,)).fetchone()
+        if row:
+            try:
+                cur = json.loads(row[0])
+            except ValueError:
+                cur = {}
+            if cur.get("token") == token:
+                conn.execute("DELETE FROM meta WHERE key=?", (_LOCK_KEY,))
+                conn.commit()
+        conn.close()
+    except Exception:
+        pass
+
+
+def write_holder(path: str):
+    """Who holds the write lock, and for how long — or None. READ-only, so it
+    still answers while the lock is held (that is the entire point)."""
+    import json
+    import time
+    try:
+        conn = sqlite3.connect("file:%s?mode=ro" % path, uri=True)
+        row = conn.execute("SELECT value FROM meta WHERE key=?",
+                           (_LOCK_KEY,)).fetchone()
+        conn.close()
+        if not row:
+            return None
+        d = json.loads(row[0])
+        d["elapsed"] = max(0.0, time.time() - float(d.get("started") or 0))
+        # A crashed writer would pin a stale row forever and cry wolf on every
+        # poll; treat anything older than the busy timeout as gone.
+        if d["elapsed"] > (BUSY_TIMEOUT_MS / 1000.0) * 2:
+            return None
+        return d
+    except Exception:
+        return None
+
+
+class write_announced:
+    """with write_announced(db, 'prune'): <long write>"""
+
+    def __init__(self, path, op, detail=""):
+        self.path, self.op, self.detail, self.tok = path, op, detail, None
+
+    def __enter__(self):
+        self.tok = announce_write(self.path, self.op, self.detail)
+        return self
+
+    def __exit__(self, *exc):
+        if self.tok:
+            release_write(self.path, self.tok)
+        return False
 
 
 def write_retry(fn, *, attempts: int = 6, base: float = 0.05):
@@ -273,10 +392,21 @@ def connect(path: str, create: bool = False) -> sqlite3.Connection:
     conn = sqlite3.connect(path)
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA synchronous=NORMAL")
-    # WAL = many readers + one writer; writers serialize. 20s gives a waiting
-    # writer plenty of room to acquire the lock under heavy multi-session load
-    # (paired with chunked bulk writes so no writer holds it for seconds).
-    conn.execute("PRAGMA busy_timeout=20000")
+    # WAL = many readers + one writer; writers serialize, so this timeout is how
+    # long a waiting writer tolerates the current one.
+    #
+    # It was 20s, on the stated premise that "chunked bulk writes so no writer
+    # holds it for seconds". That premise is false: index_terms measured 95-107s
+    # on a 1.16M-row corpus. A timeout SHORTER than the longest legitimate write
+    # converts normal contention into a hard failure - measured on 2026-08-10,
+    # `POST /api/prune/apply — OperationalError` and three consecutive
+    # `discover: background refresh failed — database is locked`, while the
+    # prune's own work was only 8.2s. The waiter was healthy; the clock was wrong.
+    #
+    # So: exceed the longest legitimate write. A waiter that blocks is visible
+    # (see announce_write / api_busy) and finishes; a waiter that times out
+    # loses the operation and reads to the user as a hang.
+    conn.execute("PRAGMA busy_timeout=%d" % BUSY_TIMEOUT_MS)
     conn.executescript(SCHEMA)
     for ddl in ("ALTER TABLE sessions ADD COLUMN pinned INTEGER DEFAULT 0",
                 "ALTER TABLE sessions ADD COLUMN tags TEXT",

@@ -1492,6 +1492,67 @@ def _friendly_error(msg):
 def post_settings(db_path, body):
     """Save provider API keys from the dashboard into .env (0600)."""
     from fable.openrouter import save_env
+    # ── SPEND APPROVAL ───────────────────────────────────────────────────────
+    # The ONLY route by which a billable model becomes callable. Deliberately
+    # per-model and stored in the user config, not an env var: FABLE_ALLOW_PAID
+    # granted every paid model at once, was set once in a shell where nobody
+    # would see it again, and could not be revoked from here.
+    #
+    # `confirm` is required for approve, matching the rule that every
+    # destructive write is confirm-gated - spending money qualifies. Revoke is
+    # NOT gated: taking permission away is always safe, and a confirm on the
+    # safe direction only trains people to click through it.
+    # Carder model pin — the action the carder-down modal offers. A pin is NOT
+    # a spend approval: it only reorders which FREE model is tried first, so it
+    # is not confirm-gated. Clearing is passing an empty string.
+    if "carder_model_pin" in body:
+        from fable import paths
+        cfg = paths.load_config()
+        pin = str(body.get("carder_model_pin") or "").strip()
+        if pin:
+            from fable.openrouter import is_free_model
+            if not is_free_model(pin):
+                raise ValueError(
+                    "%r is not free right now — pinning it would not make the "
+                    "carder work; approve it as a paid model instead" % pin)
+        # Write None to clear, never pop: save_config MERGES (cfg.update), so a
+        # popped key silently survives - that bug would have left a stale pin
+        # overriding the rotation forever with no way to clear it from the UI.
+        # None (not "") is the convention already used by proxy.py and
+        # statusline.py for exactly this, e.g. {"proxy_prior_model": None}.
+        paths.save_config({"carder_model_pin": pin or None})
+        try:
+            from fable import logs as _lg
+            _lg.log_event(db_path, "carder", "info",
+                          "model pin %s" % ("set" if pin else "cleared"), pin)
+        except Exception:
+            pass
+        return {"ok": True, "carder_model_pin": pin}
+
+    if "approve_model" in body or "revoke_model" in body:
+        from fable import paths
+        cfg = paths.load_config()
+        approved = list(cfg.get("paid_models_approved") or [])
+        if body.get("approve_model"):
+            if not body.get("confirm"):
+                raise ValueError(
+                    "approving %r lets fable spend money on it; resend with "
+                    "confirm=true" % body["approve_model"])
+            key = str(body["approve_model"]).strip()
+            if key and key not in approved:
+                approved.append(key)
+        if body.get("revoke_model"):
+            approved = [m for m in approved
+                        if m != str(body["revoke_model"]).strip()]
+        paths.save_config({"paid_models_approved": approved})
+        try:
+            logs.log_event(db_path, "settings", "warn", "paid model approval",
+                           json.dumps({k: body.get(k) for k in
+                                       ("approve_model", "revoke_model")
+                                       if body.get(k)}))
+        except Exception:
+            pass
+        return {"paid_models_approved": approved}
     updates = {}
     if body.get("openrouter_key"):
         updates["OPENROUTER_API_KEY"] = body["openrouter_key"].strip()
@@ -1571,10 +1632,19 @@ def api_settings(db_path, params):
     finally:
         conn.close()
     from fable import paths
+    # Everything the Models panel needs to render an HONEST approve/revoke list.
+    # spends_by_default names the providers that cost on every call, so the UI
+    # can badge them without hardcoding a list that drifts from the guard.
+    from fable.providers import _SPENDS
     return {"providers": availability(),
             "openrouter_key": mask("OPENROUTER_API_KEY"),
             "anthropic_key": mask("ANTHROPIC_API_KEY"),
             "openrouter_model": os.environ.get("OPENROUTER_MODEL", ""),
+            "paid_models_approved": list(
+                paths.load_config().get("paid_models_approved") or []),
+            "spends_by_default": dict(_SPENDS),
+            "legacy_allow_paid_set": bool(
+                os.environ.get("FABLE_ALLOW_PAID", "").strip()),
             "env_path": env_path(),
             "autoprune_enabled": cfg.get("autoprune_enabled") == "1",
             "autoprune_pct": float(cfg.get("autoprune_pct") or 80),
@@ -1624,11 +1694,33 @@ def api_cards_health(db_path, params):
                 " AND model IS ? AND ok = 0 AND reason IS NOT NULL "
                 "GROUP BY reason ORDER BY COUNT(*) DESC",
                 (r["provider"], r["model"])).fetchall())
+        # The HEADLINE is a WINDOW, not a lifetime total.
+        #
+        # Lifetime read 13% (17,636 ok / 132,339) while the carder was running
+        # at 99% over the last 7 days. One retired slug caused it:
+        # openai/gpt-oss-120b:free logged 126,719 attempts and 111,865 failures
+        # before OpenRouter killed it on 2026-07-26. That ratio can never
+        # recover - a flawless carder would need ~100,000 more successes to
+        # shift it - so the panel reported a problem that ended weeks ago as
+        # current state, which is the mirror of the older bug where a carder
+        # failing 86% of the time reported "idle".
+        #
+        # A number that cannot recover is not health. Lifetime is still returned
+        # (it is real history) but it is no longer the thing on the dial.
+        try:
+            days = max(1, int((params.get("days") or ["7"])[0]))
+        except (TypeError, ValueError):
+            days = 7
+        win = conn.execute(
+            "SELECT COUNT(*), COALESCE(SUM(ok),0) FROM card_attempts "
+            "WHERE ts > datetime('now', ?)", ("-%d days" % days,)).fetchone()
         tot = conn.execute(
             "SELECT COUNT(*), COALESCE(SUM(ok),0) FROM card_attempts").fetchone()
         recent = _rows(conn, "SELECT ts, provider, model, ok, reason "
                        "FROM card_attempts ORDER BY ts DESC LIMIT 40")
-        return {"by": rows, "attempts": tot[0] or 0, "ok": tot[1] or 0,
+        return {"by": rows, "attempts": win[0] or 0, "ok": win[1] or 0,
+                "window_days": days,
+                "lifetime_attempts": tot[0] or 0, "lifetime_ok": tot[1] or 0,
                 "recent": recent}
     finally:
         conn.close()
@@ -1984,14 +2076,21 @@ def post_prune_apply(db_path, body):
             and not body.get("force")):
         raise ValueError("session looks ACTIVE (modified <60s ago) — "
                          "close it first, or pass force")
-    report = prune_file(
-        live, "resume",
-        backup_dir=_default_backup_dir(db_path, body["session"]),
-        replace=True, strip_images=bool(body.get("strip_images")),
-        db_path=db_path, force=bool(body.get("force")))
-    from fable.extract import fts_extract_fn
-    from fable.indexer import index_vault
-    index_vault(db_path, [], live_file=live, extract_fn=fts_extract_fn)
+    # Announce before the long write so /api/busy can tell the user WHY their
+    # button is still spinning. A deep prune is two index passes plus the gate;
+    # measured 8.2s of real work on a 41k-record transcript, but it can wait far
+    # longer behind a terms rebuild, and an unexplained wait reads as a hang.
+    with fdb.write_announced(db_path, "deep prune", body["session"][:8]):
+        report = prune_file(
+            live, "resume",
+            backup_dir=_default_backup_dir(db_path, body["session"]),
+            replace=True, strip_images=bool(body.get("strip_images")),
+            db_path=db_path, force=bool(body.get("force")))
+        from fable.extract import fts_extract_fn
+        from fable.indexer import index_vault
+        # unconditional, unlike prune_file's pre-pass: the rewrite moved every
+        # byte offset, so every record in this file MUST be re-indexed.
+        index_vault(db_path, [], live_file=live, extract_fn=fts_extract_fn)
     report["reindexed"] = True
     return report
 
@@ -2635,6 +2734,15 @@ def post_cards_run(db_path, body):
     model = body.get("model") or None
     if provider not in PROVIDERS:
         raise ValueError(f"provider must be one of {PROVIDERS}")
+    # PRE-FLIGHT the spend guard. This handler QUEUES the job and returns
+    # {"queued": True}; the carding happens later in a worker thread, so an
+    # unapproved provider used to surface its refusal there - after the UI had
+    # already reported a started backfill that could never produce one card.
+    # Checking here turns that into an honest, synchronous refusal.
+    from fable import providers as _prov
+    blocked = _prov.spend_blocked(provider, model)
+    if blocked:
+        raise ValueError(blocked)
     LAST_PROVIDER[0] = provider
     # an explicit {recard:true} (the "re-card all now" button) always re-cards;
     # otherwise the Settings switch governs whether a run replaces existing cards
@@ -2817,9 +2925,41 @@ def post_cards_job(db_path, body):
     return {"ok": True}
 
 
+def post_cards_live(db_path, body):
+    """Turn the LIVE carder on or off.
+
+    LIVE_STATE["active"] was initialised True at import and then assigned
+    NOWHERE else — no endpoint, no CLI flag, no UI control. The continuous
+    carder could not be stopped short of killing the process, while
+    /api/cards/stop toasted "backfill stopped · queue cleared" and left it
+    running. The bulk queue and the live worker are genuinely separate (see
+    post_cards_stop), so each needs its own switch rather than one pretending
+    to cover both.
+
+    In-memory on purpose: this is a "quiet down for now" control, and a restart
+    returning to the default ON is the behaviour that matches the rest of the
+    daemon. Persisting it would silently keep carding off across restarts,
+    which is how a stalled corpus goes unnoticed."""
+    action = str(body.get("action") or "").lower()
+    if action not in ("pause", "stop", "off", "resume", "start", "on"):
+        raise ValueError("action must be pause|resume")
+    on = action in ("resume", "start", "on")
+    LIVE_STATE["active"] = on
+    if not on:
+        LIVE_STATE["status"] = "off"
+    try:
+        from fable import logs as _lg
+        _lg.log_event(db_path, "carder", "info",
+                      "live carding %s" % ("resumed" if on else "paused"),
+                      "from the dashboard")
+    except Exception:
+        pass
+    return {"active": on, "status": LIVE_STATE["status"]}
+
+
 def post_cards_stop(db_path, body):
     """Global stop — cancel every BULK job + clear the queue. Does NOT touch
-    live carding, which is an independent worker."""
+    live carding, which is an independent worker (see post_cards_live)."""
     for j in list(_JOBS.values()):
         j["_cancel"] = True
         if j["status"] != "running":
@@ -2893,6 +3033,7 @@ POST_ROUTES["/api/proxy"] = post_proxy
 POST_ROUTES["/api/log"] = post_log
 POST_ROUTES["/api/cards/run"] = post_cards_run
 POST_ROUTES["/api/cards/stop"] = post_cards_stop
+POST_ROUTES["/api/cards/live"] = post_cards_live
 POST_ROUTES["/api/cards/pause"] = post_cards_pause
 POST_ROUTES["/api/cards/resume"] = post_cards_resume
 POST_ROUTES["/api/cards/dequeue"] = post_cards_dequeue
@@ -3432,11 +3573,216 @@ def _ensure_ollama():
         print(f"  ollama: ensure skipped ({str(e)[:50]})")
 
 
+def carder_blocked_cause(db_path):
+    """The ONE carder state that cannot self-recover: no live free model left.
+
+    Deliberately narrow. A modal is the most intrusive surface there is, and
+    every nudge in hook.py carries a comment about staying silent so it does not
+    become banner blindness. So this is NOT raised for a 429 (retry handles it),
+    nor for a single retired slug (the rotation exists precisely for that - ling
+    went paid on 2026-08-06 and the fallthrough worked), nor for a transient
+    network fault. Only for "nothing left to try", where a human must choose.
+
+    An unknown catalogue returns None: not knowing is not the same as knowing
+    there is nothing, and crying wolf on a wifi blip is how a modal gets
+    trained-dismissed."""
+    from fable import cards as _c
+    from fable import openrouter as _or
+    try:
+        free = _or.free_model_ids()
+    except Exception:
+        return None
+    if not free:
+        return None
+    if not [m for m in _c.FREE_ROTATION if m in free]:
+        return "no free model available"
+    return None
+
+
+def api_cards_suggestions(db_path, params):
+    """Ranked replacements for a blocked carder, each carrying its EVIDENCE.
+
+    Order: pinned, then measured-and-passing (model_trials), then live-free but
+    untested, then paid. Every row states how it was measured, and an untested
+    model is labelled untested rather than quietly ranked beside a proven one -
+    a suggestion without evidence is the modal inventing confidence."""
+    from fable import cards as _c
+    from fable import openrouter as _or
+    from fable import paths as _paths
+    try:
+        free = _or.free_model_ids()
+    except Exception:
+        free = set()
+    pin = (_paths.load_config() or {}).get("carder_model_pin") or ""
+    trials = {}
+    conn = fdb.connect(db_path)
+    try:                          # newest trial per model
+        for r in conn.execute(
+                "SELECT model, cards_ok, cards_total, coverage, grounded, "
+                "survives, secs, summary_chars, params, verdict, ts "
+                "FROM model_trials ORDER BY ts"):
+            trials[r[0]] = r
+    finally:
+        conn.close()
+
+    out = []
+    seen = set()
+
+    def add(model, tier, why):
+        if model in seen:
+            return
+        seen.add(model)
+        t = trials.get(model)
+        ev = None
+        if t:
+            ev = {"cards": "%d/%d" % (t[1], t[2]), "coverage": round(t[3], 1),
+                  "grounded": round(100 * t[4]), "survives": round(100 * t[5]),
+                  "secs": round(t[6]), "chars": t[7], "params": t[8] or "",
+                  "verdict": t[9], "measured": t[10]}
+        out.append({"model": model, "tier": tier, "why": why,
+                    "free": model in free, "tested": bool(t), "evidence": ev,
+                    "params": _c.MODEL_PARAMS.get(model) or {}})
+
+    if pin:
+        add(pin, "pinned", "you pinned this")
+    for m, t in sorted(
+            trials.items(),
+            key=lambda kv: (kv[1][9] != "pass", -(kv[1][1]), -kv[1][4],
+                            -kv[1][7])):
+        if t[9] == "pass" and (m in free or ":" not in m):
+            add(m, "measured", "passed a trial on your own threads")
+    for m in _c.FREE_ROTATION:
+        if m in free:
+            add(m, "rotation", "in the rotation and free right now")
+    for m in sorted(free)[:8]:
+        add(m, "untested", "free right now, never trialled")
+    return {"blocked": bool(carder_blocked_cause(db_path)),
+            "cause": carder_blocked_cause(db_path),
+            "pinned": pin, "catalogue_known": bool(free),
+            "suggestions": out[:12]}
+
+
+ROUTES["/api/cards/suggestions"] = api_cards_suggestions
+
+
+_HTTPD = [None]          # set by serve(); the kill switch needs to reach it
+
+
+def post_shutdown(db_path, body):
+    """Kill switch. Stops serving AND exits the process.
+
+    Stopping the listener alone would be a lie: the carder, the discover loop,
+    the tag refresher and the touches backfill are all background threads that
+    would keep writing the index with the dashboard dark. "No feature should
+    work" means the process goes.
+
+    Two ordering constraints, both load-bearing:
+      * httpd.shutdown() must NOT be called from the handler thread - it blocks
+        until the serve loop stops, and the serve loop cannot stop while this
+        handler is still running. Hence the separate thread.
+      * the reply has to be flushed BEFORE the exit, or the dashboard sees a
+        dropped connection and reports a failure for something that worked.
+
+    An abrupt exit mid-write is safe here: SQLite is in WAL, which is crash
+    safe, and a torn transaction rolls back. A long write in flight is still
+    worth reporting, so the caller is told what it interrupted."""
+    if not body.get("confirm"):
+        raise ValueError("shutdown requires confirm: true")
+    import threading
+    import time as _t
+    holder = fdb.write_holder(db_path)
+    try:
+        from fable import logs as _lg
+        _lg.log_event(db_path, "serve", "warn", "shutdown requested",
+                      "kill switch from the dashboard")
+    except Exception:
+        pass
+
+    def _stop():
+        _t.sleep(0.6)                      # let the response flush
+        try:
+            if _HTTPD[0] is not None:
+                _HTTPD[0].shutdown()       # stop accepting, from OUR thread
+        except Exception:
+            pass
+        os._exit(0)                        # background threads are daemons but
+                                           # os._exit is what actually ends them
+    threading.Thread(target=_stop, daemon=True).start()
+    return {"stopping": True, "pid": os.getpid(),
+            "interrupted": (holder or {}).get("op"),
+            "note": "fable serve is stopping — every endpoint goes with it"}
+
+
+POST_ROUTES["/api/shutdown"] = post_shutdown
+
+
+def api_busy(db_path, params):
+    """Who holds the SQLite write lock, and for how long.
+
+    A blocked writer cannot report that it is blocked, so the HOLDER announces
+    itself before taking the lock and this reads that row. WAL keeps readers
+    alive during a write, which is the only reason this can answer at all.
+
+    The point is user-facing: a prune that waits 40s behind a terms rebuild is
+    WORKING, but with no signal it is indistinguishable from a hang - which is
+    exactly what happened on 2026-08-10, where the same prune got clicked twice
+    37 seconds apart because the first looked dead."""
+    h = fdb.write_holder(db_path)
+    if not h:
+        return {"busy": False}
+    return {"busy": True, "op": h.get("op"), "detail": h.get("detail") or "",
+            "pid": h.get("pid"), "elapsed": round(float(h.get("elapsed") or 0), 1),
+            "note": "%s has held the write lock for %ds"
+                    % (h.get("op") or "a background pass",
+                       int(h.get("elapsed") or 0))}
+
+
+ROUTES["/api/busy"] = api_busy
+
+
+def _instance_on(port, timeout=1.5):
+    """Is a fable serve ALREADY answering here? Cheap, and specific enough that
+    an unrelated app on the port is not mistaken for one of ours."""
+    import urllib.request
+    try:
+        with urllib.request.urlopen(
+                "http://127.0.0.1:%d/api/stats" % int(port),
+                timeout=timeout) as r:
+            d = json.loads(r.read().decode("utf-8", "replace"))
+        return isinstance(d, dict) and "records" in d
+    except Exception:
+        return False
+
+
 def serve(db_path: str, port: int = 8765, open_browser: bool = True):
+    """Single instance per machine. This USED to call find_free_port and
+    silently bind 8766, 8767, ... whenever 8765 was busy, so every restart that
+    did not kill its predecessor left another full daemon behind - each with its
+    own _discover_loop (index_terms: a 95-107s write transaction), carder, file
+    list warm and tag refresher, all writing the SAME SQLite file.
+
+    Measured 2026-08-10: three serve processes alive at once, and the write lock
+    contended so hard that `POST /api/prune/apply` died with
+    OperationalError('database is locked') while its own work was only 8.2s. The
+    daemons were starving each other. Auto-porting looked like convenience and
+    was the root cause, so it is gone: if fable is already serving, say so and
+    stop."""
     from fable import paths, proxy
-    port = proxy.find_free_port(port)          # 8765 busy → next free (auto-config)
+    for probe in (port, (paths.load_config() or {}).get("serve_port")):
+        if probe and _instance_on(probe):
+            url = "http://127.0.0.1:%d/" % int(probe)
+            print("fable serve is already running at %s" % url)
+            print("  not starting a second one — every extra daemon runs its "
+                  "own indexer and\n  contends for the same write lock. "
+                  "Stop that one first to restart.")
+            if open_browser:
+                import webbrowser
+                webbrowser.open(url)
+            return
+    port = proxy.find_free_port(port)          # port taken by something ELSE
     handler = type("BoundHandler", (Handler,), {"db_path": db_path})
     httpd = ThreadingHTTPServer(("127.0.0.1", port), handler)
+    _HTTPD[0] = httpd                    # the /api/shutdown kill switch needs it
     port = httpd.server_port
     try:                                       # so the statusline + SessionStart
         paths.save_config({"serve_port": port})  # ensure-up find the real port

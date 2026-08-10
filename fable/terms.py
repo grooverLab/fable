@@ -173,8 +173,9 @@ def index_terms(db_path: str, top_k: int = 12, force: bool = False) -> dict:
     would produce a DIFFERENT table, and since search and the scout rank on
     these rows, recall would drift with nothing failing. Recomputing everything
     or nothing keeps the output bit-identical to the old behaviour."""
-    conn = fdb.connect(db_path)
-    try:
+    _ann = None          # set only once the long write actually begins; the
+    conn = fdb.connect(db_path)   # fingerprint skip returns before that, and
+    try:                          # the finally must not NameError on it
         fp = None
         if not force:
             try:
@@ -250,6 +251,12 @@ def index_terms(db_path: str, top_k: int = 12, force: bool = False) -> dict:
         # COMPLETE old table. The swap is one tiny transaction holding the
         # writer lock for milliseconds. Cost is transient double disk for the
         # rows, which is the right trade against silently wrong recall.
+        # ANNOUNCE before the long write. This pass measured 95-107s on a 1.16M
+        # row corpus; anything else that wants the writer lock in that window
+        # blocks, and without this row it has no way to tell a user WHY. See
+        # db.announce_write / api_busy.
+        _ann = fdb.announce_write(db_path, "terms rebuild",
+                                  "%d rows" % len(rows))
         conn.execute("DROP TABLE IF EXISTS terms_new")
         conn.execute("""CREATE TABLE terms_new(
             term TEXT NOT NULL,
@@ -274,6 +281,8 @@ def index_terms(db_path: str, top_k: int = 12, force: bool = False) -> dict:
         conn.execute("CREATE INDEX IF NOT EXISTS idx_terms_prompt "
                      "ON terms(prompt_id)")
         conn.commit()
+        fdb.release_write(db_path, _ann)      # lock is free again — stop the
+        _ann = None                           # UI reporting a wait that ended
         stats = {"threads": len(per_thread), "terms": len(rows)}
         # Fingerprint AFTER the write, and re-read it rather than reusing the
         # value from the top: the rebuild itself commits, and a concurrent
@@ -291,4 +300,9 @@ def index_terms(db_path: str, top_k: int = 12, force: bool = False) -> dict:
             pass
         return stats
     finally:
+        # A crash mid-rebuild must not leave the row pinned, or every later
+        # poll reports a wait that is over. write_holder ages stale rows out as
+        # a backstop, but clearing it here is what keeps the signal honest.
+        if _ann:
+            fdb.release_write(db_path, _ann)
         conn.close()

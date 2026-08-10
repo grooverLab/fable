@@ -311,11 +311,74 @@ def test_heavy_endpoints_do_not_block_first_paint():
 def test_deferred_fetches_are_actually_drained():
     """A queue that is never drained is worse than no deferral: the view shows
     build()'s demo seed and nothing ever corrects it. The drain must be wired to
-    the completion of the core batch, not left to a view to remember."""
+    the completion of the core batch, not left to a view to remember.
+
+    STRONGER than "a .then exists": the batch must also CATCH. Promise.all
+    rejects on the first member that does, and the drain used to live only in
+    .then - so one failing core fetch silently stranded every deferred endpoint.
+    Observed 2026-08-10: "Remembered facts" sat on its loading line forever with
+    71 healthy rows in the table, because /api/facts is deferred and an
+    unrelated fetch (loadRecent -> /api/cards, 19.5 MB at the time) had broken
+    the batch. Both halves are pinned here so neither can be removed alone."""
     src = open(API, encoding="utf-8").read()
-    tail = src.split("]).then(function () {", 1)[1][:400]
+    i = src.index("]).catch(")            # the core Promise.all tail
+    tail = src[i:i + 1400]
     assert "_drainDeferred()" in tail, (
         "the drain must fire when the core Promise.all settles")
+    assert tail.index("]).catch(") < tail.index("_drainDeferred()"), (
+        "the catch must come BEFORE the drain, or a rejected core batch skips "
+        "it and every deferred endpoint stays unloaded")
+
+
+def test_no_loader_swallows_its_error_silently():
+    """A bare `.catch(function () { })` leaves the view holding stale data - or
+    build()'s demo SEED - with nobody told. That is the single failure mode this
+    dashboard's notification feed exists to end: "every subsystem this week
+    failed SILENTLY and stayed failed".
+
+    The rule is not "never catch". It is that every catch is a DECISION with a
+    reason on the record. A loader reports through _lost(); the two pollers that
+    stay quiet (a since-keyed log tail, and the /api/busy banner enrichment)
+    each carry a DELIBERATELY-silent note saying why - both self-heal on the
+    next tick, and reporting per tick would bury the real entries.
+
+    So: every bare catch must be justified in place. A new one added without a
+    reason fails here, which is the point - this is a ratchet, not a snapshot."""
+    src = open(API, encoding="utf-8").read()
+    bare, unjustified = "}).catch(function () { });", []
+    i = src.find(bare)
+    while i >= 0:
+        window = src[max(0, i - 700):i + 120]
+        if "DELIBERATELY silent" not in window:
+            line = src.count("\n", 0, i) + 1
+            unjustified.append(line)
+        i = src.find(bare, i + 1)
+    assert not unjustified, (
+        "bare .catch at line(s) %s swallow the error with nothing logged. Use "
+        "_lost('<endpoint>') so it reaches /api/notifications, or write a "
+        "DELIBERATELY-silent note explaining why silence is correct there."
+        % unjustified)
+
+
+def test_one_bad_session_cannot_blank_the_window_panel():
+    """loadWindow fans out one /api/context-composition call PER session. A
+    plain Promise.all all-or-nothings that: one unreadable session rejected the
+    whole batch, the outer .catch swallowed it, and settle() never ran - so
+    _winReady stayed false and the Overview window panel, the Prune session
+    picker and the Editor session picker all kept showing build()'s three
+    INVENTED sessions, which the code above settle() explicitly forbids.
+
+    The fix is a per-item catch resolving to null; wins.filter(Boolean) already
+    drops them. Pinned here because the failure is invisible in a healthy
+    corpus - every session has to read cleanly for the bug to stay hidden."""
+    src = open(API, encoding="utf-8").read()
+    i = src.index("sess.map(")
+    win = src[i:i + 320]
+    assert ".catch(" in win, (
+        "loadWindow's per-session fan-out must catch PER ITEM — a single bad "
+        "session must degrade to a missing row, not blank the whole panel")
+    assert "filter(Boolean)" in src[i:i + 700], (
+        "the batch must drop the nulls a failed row resolves to")
 
 
 def test_graph_work_is_gated_on_the_graph_view():

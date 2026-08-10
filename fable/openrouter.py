@@ -10,11 +10,18 @@ import urllib.error
 import urllib.request
 
 DEFAULT_BASE_URL = "https://openrouter.ai/api/v1"
-# the only free slug still serving as of 2026-07-26 (gemma-4-31b:free 429s hard,
-# gpt-oss-120b:free / qwen3-coder:free / nex-n2-pro:free were retired to paid-only)
-# Measured 2026-07-29 over five real card prompts: 5/5 cards at 8s average
-# vs gpt-oss-20b's 3/5 at 93s. See cards.FREE_ROTATION for the full table.
-DEFAULT_MODEL = "inclusionai/ling-3.0-flash:free"
+# The default must need NO per-model params, because a caller that passes only a
+# prompt gets this one. nemotron-nano-9b-v2 is the measured choice on both
+# counts: 4/4 cards in the 2026-08-10 trial and 274/276 successes in live
+# production. Deeper models exist (see cards.MODEL_PARAMS) but they need
+# reasoning disabled, and a default that silently requires a parameter is a
+# default that breaks for whoever forgets it.
+#
+# It replaced inclusionai/ling-3.0-flash:free, which OpenRouter moved off the
+# free tier around 2026-08-06. That left a DEAD slug as the default for four
+# days: every call that did not name a model explicitly hit the no-paid guard
+# and raised. Verify a default against the live catalogue, not against memory.
+DEFAULT_MODEL = "nvidia/nemotron-nano-9b-v2:free"
 
 
 class OpenRouterError(Exception):
@@ -99,9 +106,27 @@ def _throttle():
     _last_call[0] = time.monotonic()
 
 
-def paid_allowed() -> bool:
-    """True only if the user DELIBERATELY opted into billable models.
-    Default false: fable never starts spending on its own (see chat())."""
+def approved_paid_models() -> set:
+    """Slugs the user EXPLICITLY approved for billable use.
+
+    Written only by the dashboard's Settings approval flow, one slug at a time,
+    behind a confirm. This is the sole route to a paid call: fable never starts
+    spending on its own, and it never asks for blanket permission either."""
+    try:
+        from fable import paths
+        return {str(m) for m in
+                (paths.load_config().get("paid_models_approved") or [])}
+    except Exception:
+        return set()
+
+
+def legacy_blanket_optin() -> bool:
+    """FABLE_ALLOW_PAID used to grant permission for EVERY paid model at once.
+
+    It no longer grants anything. A single env var set once in a shell is
+    invisible at the moment money is spent and cannot be revoked from the UI,
+    which is exactly what per-model approval exists to fix. Recognised only so
+    chat() can tell a user who set it where the real control now lives."""
     return str(os.environ.get("FABLE_ALLOW_PAID", "")).strip().lower() in (
         "1", "true", "yes", "on")
 
@@ -109,13 +134,22 @@ def paid_allowed() -> bool:
 _FREE_IDS = {"t": 0.0, "ids": frozenset()}
 
 
+def _catalogue_path() -> str:
+    """Last-known-good catalogue, on disk. Without it, every process start with
+    no network lands in the UNKNOWN state, where the guard can only fall back to
+    trusting the slug's name — the weakest branch. Persisting it makes unknown
+    rare instead of routine."""
+    from fable.paths import home
+    return os.path.join(home(), "free_models.json")
+
+
 def free_model_ids(timeout: float = 8.0) -> frozenset:
     """Slugs OpenRouter prices at ZERO right now, from its own catalogue.
 
-    Returns an EMPTY set on any failure, which callers must read as "unknown",
-    never as "nothing is free" — is_free_model() only ever widens what's allowed
-    with this, so an unreachable catalogue degrades to the suffix rule rather
-    than to letting a paid model through. Cached ~1h."""
+    Returns an EMPTY set only when the price of NOTHING is known — no live
+    answer and no cached one. Callers must read empty as "unknown", never as
+    "nothing is free". Cached ~1h in memory and persisted to disk, so a network
+    blip degrades to yesterday's prices rather than to no prices at all."""
     now = time.time()
     if _FREE_IDS["ids"] and now - _FREE_IDS["t"] < 3600:
         return _FREE_IDS["ids"]
@@ -134,29 +168,70 @@ def free_model_ids(timeout: float = 8.0) -> frozenset:
             except (TypeError, ValueError):
                 continue
     except Exception:
-        return _FREE_IDS["ids"] or frozenset()   # keep any warm cache
+        if _FREE_IDS["ids"]:
+            return _FREE_IDS["ids"]                  # warm in-memory cache
+        try:                                         # cold: last good on disk
+            with open(_catalogue_path()) as f:
+                disk = {str(x) for x in (json.load(f).get("ids") or [])}
+            if disk:
+                _FREE_IDS.update(t=now, ids=frozenset(disk))
+                return _FREE_IDS["ids"]
+        except Exception:
+            pass
+        return frozenset()                           # genuinely unknown
     _FREE_IDS.update(t=now, ids=frozenset(ids))
+    try:
+        with open(_catalogue_path(), "w") as f:
+            json.dump({"t": now, "ids": sorted(ids)}, f)
+    except OSError:
+        pass
     return _FREE_IDS["ids"]
 
 
 def is_free_model(model) -> bool:
     """Is this slug free to call? PRICE is the truth, not the name.
 
-    ':free' is only a naming convention — OpenRouter also serves genuinely
-    zero-priced slugs without it (openrouter/free, the lyria previews), and a
-    suffix-only rule refused those while telling the user they were free. So the
-    fast path stays the suffix (no network on the hot path), and anything else is
-    checked against the catalogue's actual prices."""
+    The ':free' suffix used to be a fast path that returned True WITHOUT
+    consulting price. That was a hole, and a live one: inclusionai/
+    ling-3.0-flash:free kept its suffix when OpenRouter moved it off the free
+    tier, so the guard reported it free while the catalogue priced it. It was
+    the default model at the time. Only OpenRouter's habit of 404-ing a retired
+    free slug kept it from billing silently — their behaviour, not our
+    guarantee.
+
+    So the catalogue decides whenever the catalogue is known:
+      in it            -> free
+      known, not in it -> NOT free, whatever the name says
+      unknown          -> the suffix is all we have; allowed, and the caller
+                          logs it, because refusing here would stop carding on
+                          any network blip."""
     m = str(model or "")
-    if m.endswith(":free"):
-        return True
-    return m in free_model_ids()
+    ids = free_model_ids()
+    if ids:
+        return m in ids
+    return m.endswith(":free")
+
+
+def price_unknown(model) -> bool:
+    """True when the answer above rested on the slug's NAME, not its price —
+    i.e. the catalogue was unreachable. Lets callers surface an incident instead
+    of quietly trusting a suffix."""
+    return not free_model_ids() and str(model or "").endswith(":free")
 
 
 def chat(messages, model=None, api_key=None, base_url=None,
          max_tokens=1024, temperature=0.2, retries=3,
-         retry_wait=2.0) -> str:
-    """One chat completion; returns the assistant message content."""
+         retry_wait=2.0, params=None) -> str:
+    """One chat completion; returns the assistant message content.
+
+    `params` is merged into the request body for per-model controls the caller
+    needs and this signature should not enumerate. The case that forced it:
+    OpenRouter's reasoning models spend their whole budget thinking and return
+    no JSON, which reads in a bake-off as "cannot follow the schema". Measured
+    2026-07-29 vs 2026-08-10 on the same prompts — nemotron-3-super-120b went
+    from 0/9 fields to 4/4 cards purely by sending
+    {"reasoning": {"enabled": False}}. Without a passthrough, that model cannot
+    be used at all, and the rotation cannot record WHY a model needs it."""
     if api_key is None:
         api_key = os.environ.get("OPENROUTER_API_KEY", "")
     if not api_key:
@@ -171,21 +246,32 @@ def chat(messages, model=None, api_key=None, base_url=None,
     # so any well-meaning fallback that followed that hint would start charging
     # without the user ever choosing it. fable does not spend money on its own:
     # it says the model is gone and lets the user pick a live free one.
-    if not is_free_model(model) and not paid_allowed():
+    if not is_free_model(model) and model not in approved_paid_models():
+        extra = ("\nFABLE_ALLOW_PAID is set, but it no longer grants anything: "
+                 "a single env var is invisible at the moment money is spent "
+                 "and cannot be revoked from the UI. Approve this exact model "
+                 "in Settings instead." if legacy_blanket_optin() else "")
         raise OpenRouterError(
             "refusing to call %r: OpenRouter does not price it at zero and "
             "fable never spends money on its own. Pick a currently-free model "
-            "(the dashboard lists them live from /api/models/free), or set "
-            "FABLE_ALLOW_PAID=1 to opt in deliberately." % (model,))
+            "(the dashboard lists them live from /api/models/free), or approve "
+            "this model explicitly in Settings -> Models.%s" % (model, extra))
     base_url = base_url or os.environ.get("OPENROUTER_BASE_URL",
                                           DEFAULT_BASE_URL)
 
-    payload = json.dumps({
+    body = {
         "model": model,
         "messages": messages,
         "max_tokens": max_tokens,
         "temperature": temperature,
-    }).encode()
+    }
+    # merged, not overwritten in place: the named arguments stay the source of
+    # truth for the four keys above, so a stray params entry cannot silently
+    # change the model or drop the messages.
+    for k, v in (params or {}).items():
+        if k not in body:
+            body[k] = v
+    payload = json.dumps(body).encode()
 
     attempt = 0
     while True:

@@ -4,6 +4,7 @@ import shutil
 import tempfile
 import unittest
 
+from fable import db as fdb
 from fable.extract import fts_extract_fn
 from fable.indexer import index_vault
 from fable.prune import prune_file, PruneGateError
@@ -200,6 +201,56 @@ class TestEvictGate(PruneBase):
     def test_force_overrides_gate(self):
         prune_file(self.live, "resume", replace=True,
                    db_path=self.dbpath, force=True)
+
+    def test_gate_REFUSES_a_record_with_no_immutable_copy(self):
+        """The gate's whole job, and it had NO test.
+
+        Found by mutation on 2026-08-10: making check_evict_gate incapable of
+        reporting a violation left all 23 prune/hardening tests green. Every
+        existing test covered the bypass (force=True) or the happy path where
+        the fat sync had already made copies immutable - so the refusal branch,
+        the one standing between a rewrite and unrecoverable data, was never
+        executed.
+
+        Indexing the LIVE file alone gives every record a copy in a file marked
+        immutable=0. That is exactly the state the gate exists to catch: the
+        rewrite is about to invalidate those very offsets."""
+        from fable.prune import check_evict_gate
+        index_vault(self.dbpath, [], live_file=self.live,
+                    extract_fn=fts_extract_fn)
+        conn = fdb.connect(self.dbpath)
+        try:                       # no immutable copy anywhere for this record
+            self.assertEqual(conn.execute(
+                "SELECT COUNT(*) FROM copies c JOIN files f ON f.id=c.file_id "
+                "WHERE f.immutable = 1").fetchone()[0], 0)
+        finally:
+            conn.close()
+        with self.assertRaises(PruneGateError) as cm:
+            check_evict_gate(self.live, self.dbpath)
+        self.assertIn("evict gate", str(cm.exception))
+
+    def test_gate_keeps_the_STRICTEST_length_for_a_repeated_uuid(self):
+        """Batching the gate into one set query introduced a way to get this
+        wrong: staging with INSERT OR REPLACE would let a SHORT duplicate of a
+        uuid overwrite the long one, and a short immutable copy would then vouch
+        for a record it does not fully contain. MAX on conflict is the fix, and
+        this pins it."""
+        from fable.prune import check_evict_gate
+        index_vault(self.dbpath, [], live_file=self.live,
+                    extract_fn=fts_extract_fn)
+        conn = fdb.connect(self.dbpath)
+        try:                       # an immutable copy that is DELIBERATELY short
+            conn.execute("INSERT INTO files(path, size, mtime, immutable) "
+                         "VALUES('/fake/immutable.jsonl', 10, 0, 1)")
+            fid = conn.execute("SELECT id FROM files WHERE "
+                               "path='/fake/immutable.jsonl'").fetchone()[0]
+            conn.execute("INSERT INTO copies(uuid, file_id, offset, length) "
+                         "VALUES('a', ?, 0, 1)", (fid,))
+            conn.commit()
+        finally:
+            conn.close()
+        with self.assertRaises(PruneGateError):
+            check_evict_gate(self.live, self.dbpath)
 
 
 class TestLifecycleFidelity(PruneBase):
